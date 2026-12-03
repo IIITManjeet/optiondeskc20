@@ -608,6 +608,20 @@ every WebSocket client. The React app in `ui/` shows:
 - the trade tape;
 - feed health.
 
+The console build also has a **Market maker** page (`/mm`) for a running `od_mm`, fed
+from `/ws/mm` (see below). It shows:
+- P&L, with a chart of the session;
+- risk against the gate's limits, with vega per expiry;
+- quote quality, mark-outs and rejects;
+- every quote next to the market's and theo, with edge in vol points;
+- positions;
+- fills with their 1/5/30 s mark-outs.
+
+It also has the kill switch, which asks for confirmation, and live tuning, which
+lists the changes before it applies them. Both are POSTs, so they are audited.
+`npm run mock` shows it on a status recorded with `od_replay --status-out`. The
+public demo doesn't include the page or any of its code.
+
 ```sh
 ./build/od_feedd --currency BTC                       # WSL, terminal 1
 ./build/od_web --static ui/dist                       # WSL, terminal 2: http://localhost:8090
@@ -722,7 +736,7 @@ The public demo has no `od_web`, so nothing on the internet can reach either end
 | `apps/od_web.cpp` | Snapshot server for the web UI: buses → surface fit → WebSocket JSON, static files; relays `od_mm` status and commands |
 | `apps/od_snapshots.cpp` | Journal → compact, delta-encoded replay files for the demo UI |
 | `src/web_snapshot.cpp` | The web UI's snapshot JSON, shared by `od_web` and `od_snapshots` |
-| `ui/` | React + TypeScript web UI (Desk, Pricer, Research and the demo's About page; later the market maker console) |
+| `ui/` | React + TypeScript web UI (Desk, Pricer, Research, the console's Market maker page and the demo's About page) |
 | `src/deribit_orders.cpp` | Order-entry protocol: requests out, execution reports in (no I/O) |
 | `src/deribit_gateway.cpp` | Testnet gateway thread: TLS WebSocket, rings, rate-limit pacing |
 | `apps/od_gw_smoke.cpp` | End-to-end gateway check against testnet |

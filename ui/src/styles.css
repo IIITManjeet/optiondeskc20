@@ -750,3 +750,228 @@ svg.arch {
     overflow-x: auto;
   }
 }
+
+/* --- market maker (console) ------------------------------------------------ */
+
+.mm-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(300px, 0.8fr);
+  grid-template-rows: auto minmax(0, 1.3fr) minmax(0, 1fr);
+  grid-template-areas:
+    "pnl       risk      quality"
+    "quotes    quotes    tuning"
+    "positions fills     fills";
+}
+.mm-grid > .mm-pnl { grid-area: pnl; }
+.mm-grid > .mm-risk { grid-area: risk; }
+.mm-grid > .mm-quality { grid-area: quality; }
+.mm-grid > .mm-quotes { grid-area: quotes; }
+.mm-grid > .mm-tuning { grid-area: tuning; }
+.mm-grid > .mm-positions { grid-area: positions; }
+.mm-grid > .mm-fills { grid-area: fills; }
+.mm-grid > .mm-quotes .panel-body,
+.mm-grid > .mm-positions .panel-body,
+.mm-grid > .mm-fills .panel-body {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.mm-grid > .mm-pnl .panel-body,
+.mm-grid > .mm-risk .panel-body,
+.mm-grid > .mm-quality .panel-body {
+  max-height: 260px;
+}
+@media (max-width: 1100px) {
+  .mm-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-template-areas: "pnl" "risk" "quality" "quotes" "tuning" "positions" "fills";
+    overflow-y: auto;
+  }
+}
+
+.btn {
+  background: var(--panel-head);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 3px 10px;
+  font: 600 12px var(--sans);
+  cursor: pointer;
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.btn.primary:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.btn.danger:not(:disabled) {
+  border-color: var(--ask);
+  color: var(--ask);
+}
+.btn.danger:not(:disabled):hover {
+  background: var(--ask);
+  color: var(--bg);
+}
+.killswitch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.badge.mode-sim {
+  color: var(--accent);
+}
+.badge.mode-testnet {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.badge.killed {
+  color: var(--ask);
+  border-color: var(--ask);
+}
+.mono-path {
+  font: 500 12px var(--mono);
+}
+
+.pnl-big {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 8px 10px 0;
+}
+.pnl-big b {
+  font-size: 22px;
+  font-weight: 600;
+}
+.pnl-line {
+  display: block;
+  width: calc(100% - 20px);
+  height: 56px;
+  margin: 4px 10px 0;
+}
+.pnl-line.empty {
+  padding: 0;
+  height: 56px;
+  line-height: 56px;
+  font-size: 11px;
+}
+.pnl-line polyline {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+.pnl-line .zero {
+  stroke: var(--grid);
+  stroke-dasharray: 3 3;
+  vector-effect: non-scaling-stroke;
+}
+
+table.limits td.pre {
+  white-space: pre;
+}
+table.limits td.bar-cell {
+  width: 35%;
+}
+.limitbar {
+  height: 6px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+}
+.limitbar > div {
+  height: 100%;
+  background: var(--accent);
+}
+tr.lvl-near .limitbar > div {
+  background: var(--warn);
+}
+tr.lvl-over .limitbar > div {
+  background: var(--ask);
+}
+tr.lvl-over td.num:nth-child(2) {
+  color: var(--ask);
+}
+
+.mm-quote-table td.touch {
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+tr.unpriced td {
+  color: var(--muted);
+}
+h3.sub {
+  margin: 8px 10px 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.pad {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.tuning {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 4px 12px;
+  padding: 8px 10px;
+}
+.tune {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 76px;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.tune > span:first-child {
+  color: var(--muted);
+}
+.tune em {
+  font-style: normal;
+  color: var(--muted);
+  font-size: 11px;
+}
+.tune input {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--text);
+  padding: 2px 6px;
+  font: 12px var(--mono);
+  min-width: 0;
+}
+.tune input:focus {
+  outline: 1px solid var(--accent);
+  border-color: var(--accent);
+}
+.tune.changed input {
+  border-color: var(--warn);
+}
+.tune.bad input {
+  border-color: var(--ask);
+}
+.tuning-foot {
+  border-top: 1px solid var(--line);
+  padding: 6px 10px;
+}
+.changes {
+  margin: 0 0 6px;
+  padding-left: 16px;
+  font: 12px var(--mono);
+}
+.tuning-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}

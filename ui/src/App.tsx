@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { NavLink, Navigate, Route, Routes } from "react-router-dom";
 import { About } from "./pages/About";
 import { Desk } from "./pages/Desk";
@@ -8,6 +9,10 @@ const DEMO = import.meta.env.MODE === "demo";
 // The demo lands on About (docs/UI.md, Flows); the console lands on the Desk.
 const DESK_PATH = DEMO ? "/desk" : "/";
 
+// Console-only pages: a lazy import behind a build-time constant, so the demo bundle
+// has none of their code (ui/CLAUDE.md, Two builds).
+const MarketMaker = DEMO ? null : lazy(() => import("./console/MarketMaker"));
+
 // Pages not built yet arrive in later phases (docs/UI.md); they're listed disabled
 // so the layout is final from the start. The demo build lists only its own pages.
 const PAGES: { to: string; label: string; ready: boolean; demo: boolean; console: boolean }[] = [
@@ -15,7 +20,7 @@ const PAGES: { to: string; label: string; ready: boolean; demo: boolean; console
   { to: DESK_PATH, label: "Desk", ready: true, demo: true, console: true },
   { to: "/pricer", label: "Pricer", ready: true, demo: true, console: true },
   { to: "/research", label: "Research", ready: true, demo: true, console: true },
-  { to: "/mm", label: "Market maker", ready: false, demo: false, console: true },
+  { to: "/mm", label: "Market maker", ready: true, demo: false, console: true },
   { to: "/orders", label: "Orders", ready: false, demo: false, console: true },
   { to: "/configs", label: "Configs", ready: false, demo: false, console: true },
   { to: "/history", label: "History", ready: false, demo: false, console: true },
@@ -47,6 +52,16 @@ export function App() {
           <Route path={DESK_PATH} element={<Desk />} />
           <Route path="/pricer" element={<Pricer />} />
           <Route path="/research" element={<Research />} />
+          {MarketMaker && (
+            <Route
+              path="/mm"
+              element={
+                <Suspense fallback={<div className="desk-wait">Loading…</div>}>
+                  <MarketMaker />
+                </Suspense>
+              }
+            />
+          )}
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
