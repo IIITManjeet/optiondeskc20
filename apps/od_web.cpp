@@ -8,6 +8,7 @@
 // pushes each result as one JSON snapshot to every WebSocket client on /ws.
 //
 //   GET /ws             WebSocket: a snapshot per refresh (see od/web_snapshot.hpp)
+//   GET /ws/mm          WebSocket: od_mm's status and replies; commands back (see below)
 //   GET /api/snapshot   the latest snapshot, once
 //   GET /*              files from --static (the built UI), index.html otherwise
 //
@@ -16,12 +17,25 @@
 //
 // One thread per HTTP connection: a dashboard has a handful of clients, and a
 // blocking session that waits for the next snapshot and writes it is easy to follow.
+//
+// /ws/mm bridges the browser to od_mm's control socket (--mm, default
+// /tmp/od_mm_BTC.sock; "none" turns it off). It passes on everything od_mm sends and
+// reports whether od_mm is up. Commands (status, kill, set) are relayed only when
+// od_web is bound to a loopback address and the page's Origin matches its Host, so
+// no other web site open in the same browser can send them. Everything else is
+// refused here before od_mm sees it.
 
 #include <signal.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <atomic>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/local/stream_protocol.hpp>
+#include <boost/asio/read_until.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/streambuf.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
@@ -31,6 +45,7 @@
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
+#include <nlohmann/json.hpp>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -64,6 +79,7 @@ struct Args {
     int port = 8090;
     int refresh_ms = 1000;
     std::string static_dir;
+    std::string mm = "/tmp/od_mm_BTC.sock";  // od_mm's control socket; "none" disables /ws/mm
 };
 
 bool parse(int argc, char** argv, Args& a) {
@@ -77,6 +93,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (f == "--port") a.port = std::atoi(v);
         else if (f == "--refresh-ms") a.refresh_ms = std::atoi(v);
         else if (f == "--static") a.static_dir = v;
+        else if (f == "--mm") a.mm = v;
         else return false;
     }
     return a.port > 0 && a.refresh_ms >= 100;
@@ -227,6 +244,213 @@ void serve_websocket(tcp::socket sock, http::request<http::string_body>& req) {
     ws.close(websocket::close_code::going_away, ec);
 }
 
+// --- Market maker relay (/ws/mm) ------------------------------------------------
+
+bool loopback(const std::string& addr) {
+    beast::error_code ec;
+    const auto a = net::ip::make_address(addr, ec);
+    return !ec && a.is_loopback();
+}
+
+// A browser always sends Origin on a WebSocket handshake, and a page from another
+// site sends its own. Requiring Origin to match Host stops other sites' pages from
+// commanding the market maker through the user's browser. No Origin means not a
+// browser (a script on this machine): allowed.
+bool same_origin(const http::request<http::string_body>& req) {
+    const std::string origin(req[http::field::origin]);
+    if (origin.empty()) return true;
+    const std::string host(req[http::field::host]);
+    return !host.empty() && (origin == "http://" + host || origin == "https://" + host);
+}
+
+// One browser session bridged to od_mm's control socket: od_mm's lines (status,
+// replies) go to the browser as they are; the browser's commands go to od_mm after
+// a check here. Reconnects to od_mm every second while it is down, and tells the
+// browser with {"type":"mm_link","up":...}. Single-threaded on its own io_context.
+class MmRelay : public std::enable_shared_from_this<MmRelay> {
+public:
+    static constexpr std::size_t kMaxQueued = 32;  // to the browser; more: too slow, drop it
+
+    MmRelay(net::io_context& ioc, tcp::socket sock, std::string path, bool commands)
+        : ws_(std::move(sock)), mm_(ioc), retry_(ioc), tick_(ioc), path_(std::move(path)),
+          commands_(commands) {}
+
+    void start(http::request<http::string_body>& req) {
+        ws_.set_option(websocket::stream_base::decorator(
+            [](websocket::response_type& r) { r.set(http::field::server, "od_web"); }));
+        ws_.read_message_max(64 * 1024);
+        ws_.accept(req);
+        ws_.text(true);
+        read_ws();
+        connect();
+        watch_stop();
+    }
+
+private:
+    using json = nlohmann::json;
+
+    void connect() {
+        mm_.async_connect(net::local::stream_protocol::endpoint(path_), [self = shared_from_this()](auto ec) {
+            if (self->closing_) return;
+            if (ec) {
+                self->mm_down();
+                return;
+            }
+            self->mm_up_ = true;
+            self->send_link();
+            self->read_mm();
+        });
+    }
+
+    void mm_down() {
+        mm_up_ = false;
+        beast::error_code ec;
+        mm_.close(ec);
+        mm_in_.consume(mm_in_.size());
+        if (!mm_writing_) mm_q_.clear();
+        send_link();
+        retry_.expires_after(std::chrono::seconds(1));
+        retry_.async_wait([self = shared_from_this()](auto ec) {
+            if (!ec && !self->closing_) self->connect();
+        });
+    }
+
+    void send_link() {
+        if (link_sent_ == static_cast<int>(mm_up_)) return;
+        link_sent_ = mm_up_;
+        ws_send(json{{"type", "mm_link"}, {"up", mm_up_}, {"commands", commands_}, {"socket", path_}}.dump());
+    }
+
+    void read_mm() {
+        net::async_read_until(mm_, mm_in_, '\n', [self = shared_from_this()](auto ec, std::size_t n) {
+            if (self->closing_) return;
+            if (ec) {
+                self->mm_down();
+                return;
+            }
+            const auto begin = net::buffers_begin(self->mm_in_.data());
+            std::string line(begin, begin + static_cast<std::ptrdiff_t>(n - 1));
+            self->mm_in_.consume(n);
+            self->ws_send(std::move(line));
+            self->read_mm();
+        });
+    }
+
+    void read_ws() {
+        ws_.async_read(in_, [self = shared_from_this()](auto ec, std::size_t) {
+            if (ec) {
+                self->close();
+                return;
+            }
+            const auto msg = beast::buffers_to_string(self->in_.data());
+            self->in_.consume(self->in_.size());
+            self->on_browser(msg);
+            self->read_ws();
+        });
+    }
+
+    // Defence in depth: od_mm checks every command itself, but only the ones the
+    // page needs get this far.
+    void on_browser(const std::string& msg) {
+        const auto j = json::parse(msg, nullptr, false);
+        const json id = j.is_object() && j.contains("id") ? j["id"] : json(nullptr);
+        auto refuse = [&](const std::string& why) {
+            json r{{"type", "reply"}, {"ok", false}, {"error", why}};
+            if (!id.is_null()) r["id"] = id;
+            ws_send(r.dump());
+        };
+        if (!commands_) return refuse("commands are refused: od_web takes them only on a loopback address, from its own page");
+        if (!j.is_object() || !j.contains("cmd") || !j["cmd"].is_string()) return refuse("expected {\"cmd\": ...}");
+        const auto cmd = j["cmd"].get<std::string>();
+        if (cmd != "status" && cmd != "kill" && cmd != "set") return refuse("not relayed: " + cmd);
+        if (!mm_up_) return refuse("od_mm is not running");
+        if (cmd != "status") std::fprintf(stderr, "od_web: relaying %s to od_mm\n", j.dump().c_str());
+        mm_q_.push_back(j.dump() + "\n");
+        flush_mm();
+    }
+
+    void flush_mm() {
+        if (mm_writing_ || mm_q_.empty() || !mm_up_) return;
+        mm_writing_ = true;
+        net::async_write(mm_, net::buffer(mm_q_.front()), [self = shared_from_this()](auto ec, std::size_t) {
+            self->mm_writing_ = false;
+            if (ec) {
+                self->mm_q_.clear();
+                if (!self->closing_ && self->mm_up_) self->mm_down();
+                return;
+            }
+            self->mm_q_.pop_front();
+            self->flush_mm();
+        });
+    }
+
+    void ws_send(std::string s) {
+        if (closing_) return;
+        if (ws_q_.size() >= kMaxQueued) {
+            close();  // the browser isn't keeping up
+            return;
+        }
+        ws_q_.push_back(std::move(s));
+        if (!ws_writing_) write_ws();
+    }
+
+    void write_ws() {
+        ws_writing_ = true;
+        ws_.async_write(net::buffer(ws_q_.front()), [self = shared_from_this()](auto ec, std::size_t) {
+            self->ws_writing_ = false;
+            if (ec) {
+                self->close();
+                return;
+            }
+            self->ws_q_.pop_front();
+            if (!self->ws_q_.empty() && !self->closing_) self->write_ws();
+        });
+    }
+
+    void watch_stop() {
+        tick_.expires_after(std::chrono::milliseconds(250));
+        tick_.async_wait([self = shared_from_this()](auto ec) {
+            if (ec || self->closing_) return;
+            if (g_stop.load()) return self->close();
+            self->watch_stop();
+        });
+    }
+
+    // Abrupt on purpose: every pending operation then completes with an error and
+    // ioc_.run() returns once none is left.
+    void close() {
+        if (closing_) return;
+        closing_ = true;
+        retry_.cancel();
+        tick_.cancel();
+        beast::error_code ec;
+        mm_.close(ec);
+        beast::get_lowest_layer(ws_).close(ec);
+    }
+
+    websocket::stream<tcp::socket> ws_;
+    net::local::stream_protocol::socket mm_;
+    net::steady_timer retry_, tick_;
+    std::string path_;
+    bool commands_;
+    beast::flat_buffer in_;
+    net::streambuf mm_in_;
+    std::deque<std::string> ws_q_, mm_q_;
+    bool mm_up_ = false, mm_writing_ = false, ws_writing_ = false, closing_ = false;
+    int link_sent_ = -1;
+};
+
+void serve_mm(tcp::socket sock, http::request<http::string_body>& req, const Args& args) {
+    const bool commands = loopback(args.bind) && same_origin(req);
+    // The session runs async on its own io_context, in this connection's thread.
+    net::io_context ioc;
+    const auto protocol = sock.local_endpoint().protocol();
+    tcp::socket own(ioc, protocol, sock.release());
+    auto relay = std::make_shared<MmRelay>(ioc, std::move(own), args.mm, commands);
+    relay->start(req);
+    ioc.run();
+}
+
 void serve(tcp::socket sock, const Args& args) {
     beast::error_code ec;
     beast::flat_buffer buf;
@@ -235,8 +459,8 @@ void serve(tcp::socket sock, const Args& args) {
         http::read(sock, buf, req, ec);
         if (ec) return;
         if (websocket::is_upgrade(req)) {
-            if (req.target() != "/ws") return;
-            serve_websocket(std::move(sock), req);
+            if (req.target() == "/ws") serve_websocket(std::move(sock), req);
+            else if (req.target() == "/ws/mm" && args.mm != "none") serve_mm(std::move(sock), req, args);
             return;
         }
         http::response<http::string_body> res{http::status::ok, req.version()};
@@ -436,7 +660,7 @@ int main(int argc, char** argv) {
     Args args;
     if (!parse(argc, argv, args)) {
         std::puts("usage: od_web [--bus SHM_NAME] [--trades-bus SHM_NAME] [--bind ADDR] [--port N]\n"
-                  "              [--refresh-ms N] [--static DIR]");
+                  "              [--refresh-ms N] [--static DIR] [--mm SOCKET_PATH|none]");
         return 2;
     }
     struct sigaction sa {};
@@ -486,7 +710,10 @@ int main(int argc, char** argv) {
     }
 
     beast::error_code ec;
-    acceptor.close(ec);  // wakes the blocked accept()
+    // close() alone doesn't wake an accept() blocked in another thread on Linux;
+    // shutdown(2) on the listening socket does (it returns EINVAL).
+    ::shutdown(acceptor.native_handle(), SHUT_RDWR);
+    acceptor.close(ec);
     hub().wake();
     acceptor_thread.join();
     return 0;

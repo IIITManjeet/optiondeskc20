@@ -655,6 +655,20 @@ conclusions are the same: shrink by about 1000, and m = 10.
 `od_web` can start before `od_feedd` and reattaches when it restarts. It binds
 127.0.0.1 by default. A snapshot is about 400 KB; localhost handles that easily.
 
+`/ws/mm` connects the browser to `od_mm`'s control socket (`--mm PATH`, default
+`/tmp/od_mm_BTC.sock`; `--mm none` turns it off). Each browser session gets its own
+connection. Everything `od_mm` sends is passed on as is (a status of about 20 KB a
+second, plus replies), and `{"type":"mm_link","up":...}` says whether `od_mm` is
+running. `od_web` retries every second while it isn't. Commands go the other way,
+with these limits:
+- Only `status`, `kill` and `set` are relayed, and each one is logged.
+- They are relayed only when `od_web` listens on a loopback address and the page's
+  `Origin` matches its `Host`. Otherwise any web site open in the same browser could
+  send `kill` to `localhost`.
+- A refused command is answered by `od_web` itself, and `od_mm` never sees it.
+
+The public demo has no `od_web`, so nothing on the internet can reach either socket.
+
 ## What's in here
 
 | File | What it does |
@@ -692,7 +706,7 @@ conclusions are the same: shrink by about 1000, and m = 10.
 | `tools/research_export.py` | Exports the prior, its scores and replay results for the web UI's Research page |
 | `tools/prior_strength.py` | Tunes how the engine weighs the flow prior against recent trades |
 | `tools/record_loop.sh` | Records hourly journal chunks until told to stop |
-| `apps/od_web.cpp` | Snapshot server for the web UI: buses → surface fit → WebSocket JSON, static files |
+| `apps/od_web.cpp` | Snapshot server for the web UI: buses → surface fit → WebSocket JSON, static files; relays `od_mm` status and commands |
 | `apps/od_snapshots.cpp` | Journal → compact, delta-encoded replay files for the demo UI |
 | `src/web_snapshot.cpp` | The web UI's snapshot JSON, shared by `od_web` and `od_snapshots` |
 | `ui/` | React + TypeScript web UI (Desk, Pricer, Research and the demo's About page; later the market maker console) |
