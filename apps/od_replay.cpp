@@ -3,6 +3,7 @@
 //   od_replay --journal data/btc.odj --config examples/mm_btc.json
 //   od_replay --journal data/btc.odj --config a.json --config b.json   compare configs
 //   od_replay ... --json out.json   also write the summary tables as JSON (Research page)
+//   od_replay ... --status-out s.json   the first config's final market maker status (UI fixture)
 //
 // The engine sees exactly what it would have seen live: the same events in the
 // same order, and a clock that is the recorded receive time of each event.
@@ -35,6 +36,7 @@ struct Result {
     od::MmStats stats;
     std::uint64_t fills = 0;
     double volume = 0, pnl = 0, fees = 0;
+    nlohmann::json status;  // the engine's status_json() at the end, before the final cancel
 };
 
 Result run(const std::string& journal_path, const std::string& config_path, bool verbose,
@@ -70,6 +72,7 @@ Result run(const std::string& journal_path, const std::string& config_path, bool
         ++r.events;
     }
     if (r.events > 0) tick(last_ts);
+    r.status = mm->status_json();
     mm->finish();
     r.wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
     r.sim_s = (last_ts - first_ts) / 1e9;
@@ -121,6 +124,7 @@ int main(int argc, char** argv) {
     std::string journal;
     std::vector<std::string> configs;
     std::string json_out;
+    std::string status_out;
     int status_ms = 60000;
     bool quiet = false;
     for (int i = 1; i < argc; ++i) {
@@ -131,10 +135,11 @@ int main(int argc, char** argv) {
         else if (f == "--config") configs.push_back(argv[++i]);
         else if (f == "--status-ms") status_ms = std::atoi(argv[++i]);
         else if (f == "--json") json_out = argv[++i];
+        else if (f == "--status-out") status_out = argv[++i];
     }
     if (journal.empty() || configs.empty()) {
         std::puts("usage: od_replay --journal FILE --config FILE [--config FILE ...] [--status-ms N] [--quiet]\n"
-                  "                 [--json OUT]");
+                  "                 [--json OUT] [--status-out OUT]");
         return 2;
     }
     try {
@@ -176,6 +181,11 @@ int main(int argc, char** argv) {
             std::ofstream f(json_out);
             f << results_json(journal, results).dump(1) << "\n";
             if (!f) throw std::runtime_error("can't write " + json_out);
+        }
+        if (!status_out.empty()) {
+            std::ofstream f(status_out);
+            f << results.front().status.dump(1) << "\n";
+            if (!f) throw std::runtime_error("can't write " + status_out);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
