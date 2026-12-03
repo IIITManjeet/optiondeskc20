@@ -11,9 +11,12 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -92,9 +95,21 @@ struct MmStats {
     double adverse_share() const { return sides_showing ? double(sides_adverse) / sides_showing : 0.0; }
 };
 
+// One of our option fills, kept for the status feed. The mark-outs (vol points,
+// positive = the market moved our way) fill in as they settle; nullopt until then,
+// or for good if there was no two-sided market at that horizon.
+struct FillRecord {
+    std::int64_t exch_ms = 0;
+    std::string instrument;
+    Side side = Side::Buy;
+    double qty = 0.0, price = 0.0, theo = 0.0, edge_vol = 0.0;
+    std::array<std::optional<double>, 3> mark_vol{};
+};
+
 class MarketMaker {
 public:
     static constexpr std::array<int, 3> kMarkHorizons{1, 5, 30};  // seconds
+    static constexpr std::size_t kRecentFills = 200;  // kept for status_json()
 
     // `request_fit` is asked for a surface refit about once a second; the answer
     // arrives through set_view(), now (replay) or later (live, from a fit thread).
@@ -114,6 +129,19 @@ public:
     void adopt_position(const std::string& instrument, double qty, double entry_price);
     void kill();     // cancel everything, block new orders
     void finish();   // cancel everything, print the final report
+
+    // Everything the market maker page shows, as one JSON object: quotes against
+    // theo, positions, P&L, Greeks against limits, recent fills with mark-outs,
+    // quote quality, rejects and the tunable parameters. Read-only.
+    nlohmann::json status_json() const;
+    // A command from the control socket; returns the reply. Commands:
+    //   {"cmd": "status"}                 the status object
+    //   {"cmd": "kill"}                   the kill switch (one way, as SIGUSR1)
+    //   {"cmd": "set", "params": {...}}   live tuning: keys as in params_json()
+    // "set" is all-or-nothing and range-checked. It cannot loosen the risk gate: the
+    // quote size and per-instrument position stay within the limits loaded at start.
+    nlohmann::json apply_command(const nlohmann::json& cmd);
+    nlohmann::json params_json() const;
 
     bool ready() const { return view_ != nullptr && !quoted_.empty(); }
     std::size_t quoted() const { return quoted_.size(); }
@@ -144,6 +172,7 @@ private:
         std::uint32_t id;
         double side, price, qty, vega_coin;
         std::size_t h;
+        std::uint64_t fill_seq;  // into fills_, if still kept
     };
 
     void select_instruments();
@@ -182,6 +211,8 @@ private:
     std::unordered_map<std::uint32_t, std::size_t> quoted_index_;
     std::vector<PendingMark> marks_;
     std::vector<ExecEvent> events_;
+    std::deque<FillRecord> fills_;  // the last kRecentFills; fills_.front() has seq fill_seq_ - size
+    std::uint64_t fill_seq_ = 0;
     MmStats stats_;
 
     Clock::time_point now_{};

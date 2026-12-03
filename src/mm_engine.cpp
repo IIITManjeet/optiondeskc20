@@ -407,9 +407,12 @@ void MarketMaker::process_events() {
         const double edge = sign(o->req.side) * (theo - e.price) / vega_coin;
         stats_.edge_vol_qty += edge * e.qty;
         stats_.edge_qty += e.qty;
+        const std::uint64_t seq = fill_seq_++;
+        fills_.push_back({book_.last_exch_ts_ms(), o->req.instrument, o->req.side, e.qty, e.price, theo, edge, {}});
+        if (fills_.size() > kRecentFills) fills_.pop_front();
         for (std::size_t h = 0; h < kMarkHorizons.size(); ++h)
             marks_.push_back({now_ + std::chrono::seconds(kMarkHorizons[h]), *id, sign(o->req.side),
-                              e.price, e.qty, vega_coin, h});
+                              e.price, e.qty, vega_coin, h, seq});
         std::fprintf(out_, "%s FILL %-4s %4.1f %-22s @ %.4f  theo %.4f  edge %+.2f vol pts  pos %+.1f\n",
                      hms(book_.last_exch_ts_ms()).c_str(), to_string(o->req.side), e.qty,
                      o->req.instrument.c_str(), e.price, theo, edge, om_.position(o->req.instrument));
@@ -429,6 +432,8 @@ void MarketMaker::settle_marks() {
         stats_.mark_coin[m.h] += move * m.qty;
         stats_.mark_vol_qty[m.h] += move / m.vega_coin * m.qty;
         stats_.mark_qty[m.h] += m.qty;
+        const std::uint64_t first = fill_seq_ - fills_.size();
+        if (m.fill_seq >= first) fills_[m.fill_seq - first].mark_vol[m.h] = move / m.vega_coin;
         return true;
     });
 }
@@ -485,6 +490,7 @@ void MarketMaker::kill() {
     gate_.kill();
     gw_.cancel_all();
     std::fprintf(out_, "KILL SWITCH: all orders cancelled, new orders blocked\n");
+    std::fflush(out_);
 }
 
 void MarketMaker::status(bool final) {
@@ -580,6 +586,216 @@ void MarketMaker::finish() {
         std::fprintf(out_, "average model edge at fill: %+.2f vol pts over %.1f contracts\n",
                      stats_.edge_vol_qty / stats_.edge_qty, stats_.edge_qty);
     std::fflush(out_);
+}
+
+// --- Status and control -----------------------------------------------------------
+
+namespace {
+using nlohmann::json;
+json num_or_null(bool ok, double v) { return ok ? json(v) : json(nullptr); }
+json price_or_null(double coin) { return num_or_null(coin > 0.0, coin); }
+}  // namespace
+
+json MarketMaker::params_json() const {
+    return {{"half_spread_vol", cfg_.quote.half_spread_vol},
+            {"skew_vol_per_1k_vega", cfg_.quote.skew_vol_per_1k_vega},
+            {"max_skew_vol", cfg_.quote.max_skew_vol},
+            {"size", cfg_.quote.size},
+            {"max_position", cfg_.quote.max_position},
+            {"max_tick_vol", cfg_.quote.max_tick_vol},
+            {"min_edge_to_fee", cfg_.quote.min_edge_to_fee},
+            {"requote_ms", cfg_.requote_ms},
+            {"min_requote_ticks", cfg_.min_requote_ticks},
+            {"allocate_requests", cfg_.allocate_requests},
+            {"prior_strength_min", cfg_.prior_strength_min},
+            {"fill_rate_floor_per_min", cfg_.fill_rate_floor_per_min},
+            {"hedge_threshold_coin", cfg_.hedge.threshold_coin}};
+}
+
+json MarketMaker::status_json() const {
+    const bool have_view = view_ != nullptr;
+    const double index = have_view ? view_->index() : 0.0;
+    const double pnl = pnl_coin();
+    const auto& lim = gate_.limits();
+
+    json j;
+    j["type"] = "mm_status";
+    j["currency"] = ccy_;
+    j["exch_ms"] = book_.last_exch_ts_ms();
+    j["ready"] = ready();
+    j["killed"] = gate_.killed();
+    j["index"] = num_or_null(have_view, index);
+    j["pnl"] = {{"coin", pnl}, {"usd", num_or_null(have_view, pnl * index)}, {"fees_coin", om_.fees_paid()}};
+    j["orders"] = {{"live", om_.live_orders().size()},
+                   {"fills", om_.fills()},
+                   {"volume", om_.volume()},
+                   {"hedges", stats_.hedges}};
+
+    auto by_expiry = json::array();
+    for (const auto& [exp, v] : risk_.vega_by_expiry) by_expiry.push_back({{"expiry_ms", exp}, {"vega_usd", v}});
+    j["greeks"] = {{"delta_coin", hedgeable_delta()},  // what the hedger targets
+                   {"delta_usd_view", risk_.delta_usd_view},
+                   {"gamma_1pct_coin", risk_.gamma_usd_view},
+                   {"vega_usd", risk_.vega_usd},
+                   {"theta_usd", risk_.theta_usd},
+                   {"vega_by_expiry", by_expiry}};
+    j["limits"] = {{"max_order_qty", lim.max_order_qty},
+                   {"max_position", lim.max_position},
+                   {"max_abs_vega_usd", lim.max_abs_vega_usd},
+                   {"max_abs_vega_per_expiry_usd", lim.max_abs_vega_per_expiry_usd},
+                   {"price_band_vol", lim.price_band_vol},
+                   {"max_orders_per_sec", lim.max_orders_per_sec},
+                   {"hedge_threshold_coin", cfg_.hedge.threshold_coin}};
+    j["params"] = params_json();
+
+    auto positions = json::array();
+    for (const auto& row : risk_.rows) {
+        if (!row.position) continue;
+        positions.push_back({{"instrument", row.position->instrument},
+                             {"qty", row.position->qty},
+                             {"priced", row.priced},
+                             {"expiry_ms", row.expiry_ms},
+                             {"mark_coin", row.mark_coin},
+                             {"pnl_coin", row.pnl_coin},
+                             {"delta", row.delta},
+                             {"vega_usd", row.vega_usd},
+                             {"theta_usd", row.theta_usd}});
+    }
+    j["positions"] = positions;
+
+    // Our quotes against the market and theo. Edge in vol points is (theo - bid) /
+    // vega_coin on the bid and (ask - theo) / vega_coin on the ask.
+    auto quotes = json::array();
+    for (const auto& s : quoted_) {
+        const auto* q = book_.quote(s.id);
+        double T, theo_iv;
+        if (!q || !have_view || !theo_for(*q, T, theo_iv)) continue;
+        const auto g = black76_greeks(q->type, q->underlying, q->strike, T, theo_iv);
+        const auto* b = s.bid_order ? om_.find(s.bid_order) : nullptr;
+        const auto* a = s.ask_order ? om_.find(s.ask_order) : nullptr;
+        quotes.push_back({{"instrument", s.name},
+                          {"type", q->type == OptionType::Call ? "C" : "P"},
+                          {"strike", q->strike},
+                          {"expiry_ms", q->expiry_ms},
+                          {"bid", price_or_null(q->bid)},
+                          {"ask", price_or_null(q->ask)},
+                          {"our_bid", price_or_null(b && b->live() ? b->req.price : 0.0)},
+                          {"our_ask", price_or_null(a && a->live() ? a->req.price : 0.0)},
+                          {"theo", usd_to_coin(g.price, q->underlying)},
+                          {"theo_iv", theo_iv},
+                          {"vega_coin", usd_to_coin(g.vega, q->underlying)},
+                          {"position", om_.position(s.name)},
+                          {"trades_per_min", expected_trades_per_min(s, *q)}});
+    }
+    j["quotes"] = quotes;
+
+    auto fills = json::array();
+    for (const auto& f : fills_) {
+        auto marks = json::array();
+        for (const auto& m : f.mark_vol) marks.push_back(m ? json(*m) : json(nullptr));
+        fills.push_back({{"exch_ms", f.exch_ms},
+                         {"instrument", f.instrument},
+                         {"side", to_string(f.side)},
+                         {"qty", f.qty},
+                         {"price", f.price},
+                         {"theo", f.theo},
+                         {"edge_vol", f.edge_vol},
+                         {"mark_vol", marks}});
+    }
+    j["fills"] = fills;
+    j["mark_horizons_s"] = kMarkHorizons;
+
+    auto markouts = json::array();
+    for (std::size_t h = 0; h < kMarkHorizons.size(); ++h) {
+        const bool any = stats_.mark_qty[h] > 0.0;
+        markouts.push_back({{"horizon_s", kMarkHorizons[h]},
+                            {"vol", num_or_null(any, any ? stats_.mark_vol_qty[h] / stats_.mark_qty[h] : 0.0)},
+                            {"coin", stats_.mark_coin[h]}});
+    }
+    j["quality"] = {{"trades_quoted", stats_.trades_quoted},
+                    {"trades_at_quote", stats_.trades_at_quote},
+                    {"quotes_up", stats_.quotes_up()},
+                    {"off_target_vol", stats_.avg_off_target_vol()},
+                    {"too_generous", stats_.adverse_share()},
+                    {"deferred", stats_.deferred},
+                    {"requests", stats_.requests},
+                    {"short_dated_share", stats_.short_dated_share()},
+                    {"edge_at_fill_vol", num_or_null(stats_.edge_qty > 0, stats_.edge_qty > 0
+                                                                              ? stats_.edge_vol_qty / stats_.edge_qty
+                                                                              : 0.0)},
+                    {"markouts", markouts}};
+    j["rejects"] = stats_.rejects;
+    return j;
+}
+
+json MarketMaker::apply_command(const json& c) {
+    const auto fail = [](const std::string& why) { return json{{"ok", false}, {"error", why}}; };
+    const auto cmd_it = c.is_object() ? c.find("cmd") : c.end();
+    if (cmd_it == c.end() || !cmd_it->is_string()) return fail("expected {\"cmd\": \"...\"}");
+    const auto cmd = cmd_it->get<std::string>();
+    if (cmd == "status") return {{"ok", true}, {"status", status_json()}};
+    if (cmd == "kill") {
+        kill();
+        return {{"ok", true}, {"killed", true}};
+    }
+    if (cmd != "set") return fail("unknown command: " + cmd);
+
+    const auto p = c.find("params");
+    if (p == c.end() || !p->is_object() || p->empty()) return fail("set needs a non-empty \"params\" object");
+
+    // Work on a copy so a bad value leaves everything as it was. The ranges are
+    // sanity bounds; size and max_position are also capped by the risk gate's limits,
+    // which can only be changed by restarting with a new config.
+    MmConfig next = cfg_;
+    const auto& lim = gate_.limits();
+    struct Num {
+        const char* key;
+        double* v;
+        double lo, hi;
+    };
+    const Num nums[] = {
+        {"half_spread_vol", &next.quote.half_spread_vol, 0.001, 0.5},
+        {"skew_vol_per_1k_vega", &next.quote.skew_vol_per_1k_vega, 0.0, 0.1},
+        {"max_skew_vol", &next.quote.max_skew_vol, 0.0, 0.5},
+        {"size", &next.quote.size, 0.1, lim.max_order_qty},
+        {"max_position", &next.quote.max_position, 0.0, lim.max_position},
+        {"max_tick_vol", &next.quote.max_tick_vol, 0.001, 1.0},
+        {"min_edge_to_fee", &next.quote.min_edge_to_fee, 0.0, 100.0},
+        {"min_requote_ticks", &next.min_requote_ticks, 0.0, 100.0},
+        {"prior_strength_min", &next.prior_strength_min, 0.0, 1e5},
+        {"fill_rate_floor_per_min", &next.fill_rate_floor_per_min, 0.0, 10.0},
+        {"hedge_threshold_coin", &next.hedge.threshold_coin, 0.01, 10.0},
+    };
+    for (const auto& [key, val] : p->items()) {
+        if (key == "allocate_requests") {
+            if (!val.is_boolean()) return fail(key + " must be true or false");
+            next.allocate_requests = val.get<bool>();
+            continue;
+        }
+        if (key == "requote_ms") {
+            if (!val.is_number_integer() || val.get<long long>() < 50 || val.get<long long>() > 60000)
+                return fail("requote_ms must be an integer in [50, 60000]");
+            next.requote_ms = val.get<int>();
+            continue;
+        }
+        const auto n = std::find_if(std::begin(nums), std::end(nums), [&](const Num& x) { return key == x.key; });
+        if (n == std::end(nums)) return fail("not tunable: " + key);
+        if (!val.is_number()) return fail(key + " must be a number");
+        const double x = val.get<double>();
+        if (!std::isfinite(x) || x < n->lo || x > n->hi)
+            return fail(key + " must be in [" + json(n->lo).dump() + ", " + json(n->hi).dump() + "]");
+        *n->v = x;
+    }
+
+    const auto before = params_json();
+    cfg_ = std::move(next);
+    const auto after = params_json();
+    for (const auto& [key, val] : after.items())  // audit trail in the log
+        if (before[key] != val)
+            std::fprintf(out_, "%s SET %s %s -> %s\n", hms(book_.last_exch_ts_ms()).c_str(), key.c_str(),
+                         before[key].dump().c_str(), val.dump().c_str());
+    std::fflush(out_);
+    return {{"ok", true}, {"params", after}};
 }
 
 }  // namespace od

@@ -17,9 +17,18 @@
 //
 // Ctrl-C cancels everything and prints a summary. SIGUSR1 trips the kill switch:
 // cancel all, reject every new order, keep reporting.
+//
+// Control socket (od/control_socket.hpp), /tmp/od_mm_<CCY>[_testnet].sock by default:
+// JSON lines. A status object (MarketMaker::status_json() plus mode, config, pid)
+// every --control-ms to each client, and commands answered one reply per line:
+//   echo '{"cmd":"kill"}' | nc -NU /tmp/od_mm_BTC.sock
+//   {"cmd":"set","params":{"half_spread_vol":0.02}}       live tuning
+//   {"cmd":"status"}                                      status now
+// An "id" in a command is echoed in its reply.
 
 #include <signal.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -31,6 +40,9 @@
 #include <string>
 #include <thread>
 
+#include <unistd.h>
+
+#include "od/control_socket.hpp"
 #include "od/deribit_gateway.hpp"
 #include "od/feed_bus.hpp"
 #include "od/mm_engine.hpp"
@@ -48,8 +60,10 @@ struct Args {
     std::string trades_bus;  // default od_trades_<CCY>[_testnet]
     std::string config = "examples/mm_btc.json";
     std::string gateway = "sim";
+    std::string control;     // default /tmp/od_mm_<CCY>[_testnet].sock; "none" disables
     int duration_s = 0;
     int status_ms = 5000;
+    int control_ms = 1000;
     bool show_quotes = false;
     bool adopt_positions = false;
 };
@@ -73,6 +87,8 @@ bool parse(int argc, char** argv, Args& a) {
         else if (f == "--gateway") a.gateway = v;
         else if (f == "--duration") a.duration_s = std::atoi(v);
         else if (f == "--status-ms") a.status_ms = std::atoi(v);
+        else if (f == "--control") a.control = v;
+        else if (f == "--control-ms") a.control_ms = std::max(100, std::atoi(v));
         else return false;
     }
     if (a.gateway != "sim" && a.gateway != "testnet") return false;
@@ -133,7 +149,8 @@ int main(int argc, char** argv) {
     if (!parse(argc, argv, args)) {
         std::puts(
             "usage: od_mm [--gateway sim|testnet] [--config FILE] [--duration S] [--status-ms N]\n"
-            "             [--show-quotes] [--adopt-positions] [--bus SHM_NAME] [--trades-bus SHM_NAME]");
+            "             [--show-quotes] [--adopt-positions] [--bus SHM_NAME] [--trades-bus SHM_NAME]\n"
+            "             [--control SOCKET_PATH|none] [--control-ms N]");
         return 2;
     }
     struct sigaction sa {};
@@ -201,6 +218,45 @@ int main(int argc, char** argv) {
     mm.set_show_quotes(args.show_quotes);
     for (const auto& u : reader->snapshot()) mm.on_ticker(u);
 
+    std::optional<od::ControlServer> control;
+    if (args.control != "none") {
+        const auto path = args.control.empty() ? "/tmp/od_mm_" + ccy + (testnet ? "_testnet" : "") + ".sock"
+                                               : args.control;
+        try {
+            control.emplace(path);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "error: control socket: %s\n", e.what());
+            return 1;
+        }
+        std::fprintf(stderr, "od_mm: control socket %s\n", path.c_str());
+    }
+    const auto started_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+    auto full_status = [&] {
+        auto s = mm.status_json();
+        s["mode"] = testnet ? "testnet" : "sim";
+        s["config"] = args.config;
+        s["pid"] = ::getpid();
+        s["started_ms"] = started_ms;
+        return s;
+    };
+    auto on_command = [&](std::string_view line) {
+        nlohmann::json reply;
+        nlohmann::json cmd = nlohmann::json::parse(line, nullptr, false);
+        if (cmd.is_discarded()) {
+            reply = {{"ok", false}, {"error", "not JSON"}};
+        } else {
+            reply = mm.apply_command(cmd);
+            // The engine's status lacks what only the driver knows.
+            if (reply.contains("status")) reply["status"] = full_status();
+            if (cmd.is_object() && cmd.contains("id")) reply["id"] = cmd["id"];
+        }
+        reply["type"] = "reply";
+        return reply.dump();
+    };
+    auto next_control = od::Clock::now(), next_push = od::Clock::now();
+
     if (deribit) {
         // Positions we didn't create would be invisible to risk and hedging. Refuse
         // to trade on top of them unless told to take them over.
@@ -254,6 +310,16 @@ int main(int argc, char** argv) {
         }
         const auto now = od::Clock::now();
         mm.on_timer(now);
+
+        // Every 10 ms is plenty for commands, and keeps syscalls off the hot loop.
+        if (control && now >= next_control) {
+            control->poll(on_command);
+            if (now >= next_push && control->clients() > 0) {
+                control->broadcast(full_status().dump());
+                next_push = now + std::chrono::milliseconds(args.control_ms);
+            }
+            next_control = now + std::chrono::milliseconds(10);
+        }
 
         if (!announced && mm.ready()) {
             announced = true;

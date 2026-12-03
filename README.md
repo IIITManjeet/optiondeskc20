@@ -236,6 +236,30 @@ clock or a socket: drivers feed it market data and the time. `od_mm` drives it l
 (`SimGateway`); the engine only sees the `Gateway` interface, so the Deribit testnet
 gateway can replace it.
 
+**Control socket.** `od_mm` listens on a Unix socket, `/tmp/od_mm_BTC.sock` by
+default (`_testnet` added in testnet mode; `--control PATH`, or `none`). It speaks
+JSON lines. Once a second (`--control-ms`) every client gets the status the market
+maker page will show: quotes against theo, positions, P&L, Greeks against limits,
+the last 200 fills with their 1/5/30 s mark-outs, quote quality, rejects and the
+current parameters. Commands get one reply each, and an `"id"` is echoed back:
+
+```bash
+echo '{"cmd":"kill"}' | nc -NU /tmp/od_mm_BTC.sock      # kill switch, as kill -USR1
+echo '{"cmd":"set","params":{"half_spread_vol":0.02}}' | nc -NU /tmp/od_mm_BTC.sock
+echo '{"cmd":"status"}' | nc -NU /tmp/od_mm_BTC.sock    # status now
+nc -U /tmp/od_mm_BTC.sock                                # watch the status stream
+```
+
+`set` tunes the quoting parameters live: spread, skew, size, position, tick and fee
+filters, requote rate, allocator and flow-prior weight, hedge threshold. A `set` is
+all-or-nothing: one bad key or value and nothing changes. Values are range-checked,
+and each change is logged. It can't loosen the risk gate: size stays at or below
+`max_order_qty`, position at or below the gate's `max_position`, and the gate's
+limits change only with a restart. The socket is mode 0600, so only the user running
+`od_mm` can connect. A second `od_mm` on the same path is refused, and a socket file
+left by a crashed one is replaced. This changes no trading decision: `od_replay`
+output is byte-identical.
+
 **Fill model.** `od_feedd` also publishes every public option trade on a second bus
 topic (`od_trades_BTC`). The simulator keeps a queue estimate per resting order:
 joining the best price puts us behind the displayed size, improving it puts us first,
@@ -658,6 +682,7 @@ conclusions are the same: shrink by about 1000, and m = 10.
 | `src/gateway.cpp` | Gateway interface, simulated exchange, hedge sizing |
 | `src/mm_engine.cpp` | Market-making engine: quoting, gate, fills, hedge, mark-outs |
 | `apps/od_mm.cpp` | Live driver for the engine on the feed buses |
+| `src/control_socket.cpp` | JSON-lines Unix socket: `od_mm` status out, commands in |
 | `src/journal.cpp` | Binary market-data journal (writer and mmap reader) |
 | `apps/od_record.cpp` | Records the feed buses to a journal |
 | `apps/od_replay.cpp` | Deterministic replay of the engine over a journal |
@@ -670,7 +695,7 @@ conclusions are the same: shrink by about 1000, and m = 10.
 | `apps/od_web.cpp` | Snapshot server for the web UI: buses → surface fit → WebSocket JSON, static files |
 | `apps/od_snapshots.cpp` | Journal → compact, delta-encoded replay files for the demo UI |
 | `src/web_snapshot.cpp` | The web UI's snapshot JSON, shared by `od_web` and `od_snapshots` |
-| `ui/` | React + TypeScript web UI (Desk, Pricer and the demo's About page; later market maker and research pages) |
+| `ui/` | React + TypeScript web UI (Desk, Pricer, Research and the demo's About page; later the market maker console) |
 | `src/deribit_orders.cpp` | Order-entry protocol: requests out, execution reports in (no I/O) |
 | `src/deribit_gateway.cpp` | Testnet gateway thread: TLS WebSocket, rings, rate-limit pacing |
 | `apps/od_gw_smoke.cpp` | End-to-end gateway check against testnet |
