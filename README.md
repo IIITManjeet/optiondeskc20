@@ -655,19 +655,32 @@ conclusions are the same: shrink by about 1000, and m = 10.
 `od_web` can start before `od_feedd` and reattaches when it restarts. It binds
 127.0.0.1 by default. A snapshot is about 400 KB; localhost handles that easily.
 
-`/ws/mm` connects the browser to `od_mm`'s control socket (`--mm PATH`, default
-`/tmp/od_mm_BTC.sock`; `--mm none` turns it off). Each browser session gets its own
-connection. Everything `od_mm` sends is passed on as is (a status of about 20 KB a
-second, plus replies), and `{"type":"mm_link","up":...}` says whether `od_mm` is
-running. `od_web` retries every second while it isn't. Commands go the other way,
-with these limits:
-- Only `status`, `kill` and `set` are relayed, and each one is logged.
-- They are relayed only when `od_web` listens on a loopback address and the page's
-  `Origin` matches its `Host`. Otherwise any web site open in the same browser could
-  send `kill` to `localhost`.
-- A refused command is answered by `od_web` itself, and `od_mm` never sees it.
+**Market maker.** `od_web` talks to `od_mm`'s control socket (`--mm PATH`, default
+`/tmp/od_mm_BTC.sock`; `--mm none` turns this off).
+- **`/ws/mm`** is read-only. It passes on `od_mm`'s status, about 20 KB a second.
+  `{"type":"mm_link","up":...}` says whether `od_mm` is running, and `od_web` retries
+  every second while it isn't.
+- **`POST /api/mm`** carries every control action, e.g. `{"cmd":"kill"}` or
+  `{"cmd":"set","params":{"half_spread_vol":0.02}}`. The response is `od_mm`'s
+  reply, so `"ok"` says whether the change applied. `od_web` checks each request
+  before `od_mm` sees it, and refuses it unless:
+  - the command is `kill` or `set`;
+  - `od_web` listens on a loopback address;
+  - the page's `Origin` matches `od_web`'s `Host`;
+  - the body is `application/json`.
 
-The public demo has no `od_web`, so nothing on the internet can reach either socket.
+  The last two keep other web sites out. Without them, any page open in the same
+  browser could post `kill` to `localhost`. With them, a cross-site fetch needs a
+  CORS preflight, and `od_web` never grants one.
+- **The audit log** records every POST, accepted or refused: time, origin, command
+  and outcome, as JSON lines in `--audit`, by default
+  `~/.local/state/optionsdesk/audit.jsonl`.
+
+```bash
+curl -s localhost:8090/api/mm -H 'Content-Type: application/json' -d '{"cmd":"kill"}'
+```
+
+The public demo has no `od_web`, so nothing on the internet can reach either endpoint.
 
 ## What's in here
 

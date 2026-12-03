@@ -8,7 +8,8 @@
 // pushes each result as one JSON snapshot to every WebSocket client on /ws.
 //
 //   GET /ws             WebSocket: a snapshot per refresh (see od/web_snapshot.hpp)
-//   GET /ws/mm          WebSocket: od_mm's status and replies; commands back (see below)
+//   GET /ws/mm          WebSocket, read-only: od_mm's status (see below)
+//   POST /api/mm        a market maker command: {"cmd":"kill"} or {"cmd":"set",...}
 //   GET /api/snapshot   the latest snapshot, once
 //   GET /*              files from --static (the built UI), index.html otherwise
 //
@@ -18,15 +19,19 @@
 // One thread per HTTP connection: a dashboard has a handful of clients, and a
 // blocking session that waits for the next snapshot and writes it is easy to follow.
 //
-// /ws/mm bridges the browser to od_mm's control socket (--mm, default
-// /tmp/od_mm_BTC.sock; "none" turns it off). It passes on everything od_mm sends and
-// reports whether od_mm is up. Commands (status, kill, set) are relayed only when
-// od_web is bound to a loopback address and the page's Origin matches its Host, so
-// no other web site open in the same browser can send them. Everything else is
-// refused here before od_mm sees it.
+// The market maker (--mm, od_mm's control socket, default /tmp/od_mm_BTC.sock;
+// "none" turns both endpoints off). /ws/mm passes on od_mm's status and reports
+// whether od_mm is up. Every control action is a POST to /api/mm, relayed only when
+// od_web is bound to a loopback address, the page's Origin matches its Host, and the
+// body is application/json (a cross-site fetch then needs a CORS preflight, which
+// od_web never grants), so no other web site open in the same browser can send one.
+// Only kill and set get through. Every POST, accepted or refused, is a line in the
+// audit log (--audit, JSON lines, default ~/.local/state/optionsdesk/audit.jsonl).
 
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -41,8 +46,10 @@
 #include <boost/beast/websocket.hpp>
 #include <chrono>
 #include <condition_variable>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <nlohmann/json.hpp>
@@ -80,6 +87,7 @@ struct Args {
     int refresh_ms = 1000;
     std::string static_dir;
     std::string mm = "/tmp/od_mm_BTC.sock";  // od_mm's control socket; "none" disables /ws/mm
+    std::string audit;  // default ~/.local/state/optionsdesk/audit.jsonl
 };
 
 bool parse(int argc, char** argv, Args& a) {
@@ -94,6 +102,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (f == "--refresh-ms") a.refresh_ms = std::atoi(v);
         else if (f == "--static") a.static_dir = v;
         else if (f == "--mm") a.mm = v;
+        else if (f == "--audit") a.audit = v;
         else return false;
     }
     return a.port > 0 && a.refresh_ms >= 100;
@@ -252,10 +261,10 @@ bool loopback(const std::string& addr) {
     return !ec && a.is_loopback();
 }
 
-// A browser always sends Origin on a WebSocket handshake, and a page from another
-// site sends its own. Requiring Origin to match Host stops other sites' pages from
-// commanding the market maker through the user's browser. No Origin means not a
-// browser (a script on this machine): allowed.
+// Browsers send Origin on every WebSocket handshake and every POST, and a page from
+// another site sends its own. Requiring Origin to match Host stops other sites'
+// pages from commanding the market maker through the user's browser. No Origin
+// means not a browser (a script on this machine): allowed.
 bool same_origin(const http::request<http::string_body>& req) {
     const std::string origin(req[http::field::origin]);
     if (origin.empty()) return true;
@@ -263,10 +272,11 @@ bool same_origin(const http::request<http::string_body>& req) {
     return !host.empty() && (origin == "http://" + host || origin == "https://" + host);
 }
 
-// One browser session bridged to od_mm's control socket: od_mm's lines (status,
-// replies) go to the browser as they are; the browser's commands go to od_mm after
-// a check here. Reconnects to od_mm every second while it is down, and tells the
-// browser with {"type":"mm_link","up":...}. Single-threaded on its own io_context.
+// One browser session following od_mm's control socket, read-only: od_mm's status
+// lines go to the browser as they are. Commands are POSTs (see post_mm). Reconnects
+// to od_mm every second while it is down, and tells the browser with
+// {"type":"mm_link","up":...,"commands":...}, where "commands" says whether this
+// od_web would accept a POST from this page. Single-threaded on its own io_context.
 class MmRelay : public std::enable_shared_from_this<MmRelay> {
 public:
     static constexpr std::size_t kMaxQueued = 32;  // to the browser; more: too slow, drop it
@@ -307,7 +317,6 @@ private:
         beast::error_code ec;
         mm_.close(ec);
         mm_in_.consume(mm_in_.size());
-        if (!mm_writing_) mm_q_.clear();
         send_link();
         retry_.expires_after(std::chrono::seconds(1));
         retry_.async_wait([self = shared_from_this()](auto ec) {
@@ -342,45 +351,9 @@ private:
                 self->close();
                 return;
             }
-            const auto msg = beast::buffers_to_string(self->in_.data());
+            // Read-only: anything the browser sends is ignored (commands are POSTs).
             self->in_.consume(self->in_.size());
-            self->on_browser(msg);
             self->read_ws();
-        });
-    }
-
-    // Defence in depth: od_mm checks every command itself, but only the ones the
-    // page needs get this far.
-    void on_browser(const std::string& msg) {
-        const auto j = json::parse(msg, nullptr, false);
-        const json id = j.is_object() && j.contains("id") ? j["id"] : json(nullptr);
-        auto refuse = [&](const std::string& why) {
-            json r{{"type", "reply"}, {"ok", false}, {"error", why}};
-            if (!id.is_null()) r["id"] = id;
-            ws_send(r.dump());
-        };
-        if (!commands_) return refuse("commands are refused: od_web takes them only on a loopback address, from its own page");
-        if (!j.is_object() || !j.contains("cmd") || !j["cmd"].is_string()) return refuse("expected {\"cmd\": ...}");
-        const auto cmd = j["cmd"].get<std::string>();
-        if (cmd != "status" && cmd != "kill" && cmd != "set") return refuse("not relayed: " + cmd);
-        if (!mm_up_) return refuse("od_mm is not running");
-        if (cmd != "status") std::fprintf(stderr, "od_web: relaying %s to od_mm\n", j.dump().c_str());
-        mm_q_.push_back(j.dump() + "\n");
-        flush_mm();
-    }
-
-    void flush_mm() {
-        if (mm_writing_ || mm_q_.empty() || !mm_up_) return;
-        mm_writing_ = true;
-        net::async_write(mm_, net::buffer(mm_q_.front()), [self = shared_from_this()](auto ec, std::size_t) {
-            self->mm_writing_ = false;
-            if (ec) {
-                self->mm_q_.clear();
-                if (!self->closing_ && self->mm_up_) self->mm_down();
-                return;
-            }
-            self->mm_q_.pop_front();
-            self->flush_mm();
         });
     }
 
@@ -435,8 +408,8 @@ private:
     bool commands_;
     beast::flat_buffer in_;
     net::streambuf mm_in_;
-    std::deque<std::string> ws_q_, mm_q_;
-    bool mm_up_ = false, mm_writing_ = false, ws_writing_ = false, closing_ = false;
+    std::deque<std::string> ws_q_;
+    bool mm_up_ = false, ws_writing_ = false, closing_ = false;
     int link_sent_ = -1;
 };
 
@@ -449,6 +422,116 @@ void serve_mm(tcp::socket sock, http::request<http::string_body>& req, const Arg
     auto relay = std::make_shared<MmRelay>(ioc, std::move(own), args.mm, commands);
     relay->start(req);
     ioc.run();
+}
+
+// --- Market maker commands (POST /api/mm) and the audit log ------------------------
+
+// JSON lines, one per control action, accepted or refused. Leaked like the Hub.
+class Audit {
+public:
+    void open(const std::string& path) {
+        std::error_code ec;
+        fs::create_directories(fs::path(path).parent_path(), ec);
+        f_.open(path, std::ios::app);
+        if (!f_) std::fprintf(stderr, "warning: cannot open audit log %s\n", path.c_str());
+    }
+    void write(const nlohmann::json& rec) {
+        std::lock_guard lk(m_);
+        if (f_) f_ << rec.dump() << '\n' << std::flush;
+    }
+
+private:
+    std::mutex m_;
+    std::ofstream f_;
+};
+
+Audit& audit() {
+    static Audit* a = new Audit;
+    return *a;
+}
+
+struct MmDown : std::runtime_error {
+    MmDown() : std::runtime_error("od_mm is not running") {}
+};
+
+// One command to od_mm on a connection of its own; waits at most 3 s for the reply,
+// skipping the status lines od_mm sends every client.
+nlohmann::json ask_mm(const std::string& path, const nlohmann::json& cmd) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) throw std::runtime_error("socket failed");
+    struct Closer {
+        int fd;
+        ~Closer() { ::close(fd); }
+    } closer{fd};
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (path.size() >= sizeof a.sun_path) throw std::runtime_error("--mm path too long");
+    std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0) throw MmDown();
+    timeval tv{1, 0};  // per recv; the loop enforces the 3 s
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    const auto line = cmd.dump() + "\n";
+    if (::send(fd, line.data(), line.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(line.size()))
+        throw std::runtime_error("od_mm closed the connection");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    std::string in;
+    char buf[16384];
+    for (;;) {
+        for (std::size_t nl; (nl = in.find('\n')) != std::string::npos;) {
+            auto j = nlohmann::json::parse(std::string_view(in).substr(0, nl), nullptr, false);
+            in.erase(0, nl + 1);
+            if (j.is_object() && j.value("type", "") == "reply") return j;
+        }
+        if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("od_mm did not answer within 3 s");
+        const auto n = ::recv(fd, buf, sizeof buf, 0);
+        if (n > 0) in.append(buf, static_cast<std::size_t>(n));
+        else if (n == 0) throw std::runtime_error("od_mm closed the connection");
+        else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) throw std::runtime_error("od_mm read failed");
+    }
+}
+
+// A control action from the page. Checked here before od_mm sees it (od_mm checks
+// the values itself), relayed, and written to the audit log either way.
+std::pair<http::status, nlohmann::json> post_mm(const http::request<http::string_body>& req, const Args& args,
+                                                const std::string& from) {
+    using json = nlohmann::json;
+    json rec{{"ts_ms", system_ms()}, {"from", from}, {"origin", std::string(req[http::field::origin])}};
+    // Parsed first, so even a refused attempt is logged with what it tried to do.
+    const auto cmd = json::parse(req.body().substr(0, 64 * 1024), nullptr, false);
+    rec["cmd"] = cmd.is_discarded() ? json(req.body().substr(0, 200)) : cmd;
+    auto done = [&](http::status s, json reply) {
+        rec["http"] = static_cast<int>(s);
+        rec["ok"] = reply.value("ok", false);
+        if (reply.contains("error")) rec["error"] = reply["error"];
+        audit().write(rec);
+        std::fprintf(stderr, "od_web: %s %s from %s: %s\n", rec.contains("cmd") ? rec["cmd"].dump().c_str() : "?",
+                     rec["ok"].get<bool>() ? "done" : "refused", from.c_str(),
+                     reply.value("error", std::string("ok")).c_str());
+        return std::pair{s, std::move(reply)};
+    };
+    auto refuse = [&](http::status s, const std::string& why) { return done(s, {{"ok", false}, {"error", why}}); };
+
+    if (args.mm == "none") return refuse(http::status::not_found, "od_web runs with --mm none");
+    if (!loopback(args.bind)) return refuse(http::status::forbidden, "refused: od_web takes commands only on a loopback address");
+    if (!same_origin(req)) return refuse(http::status::forbidden, "refused: the request comes from another site's page");
+    // Also forces a CORS preflight for any cross-site fetch, which od_web never answers.
+    if (std::string(req[http::field::content_type]).rfind("application/json", 0) != 0)
+        return refuse(http::status::unsupported_media_type, "Content-Type must be application/json");
+    if (req.body().size() > 64 * 1024) return refuse(http::status::payload_too_large, "command too long");
+    if (!cmd.is_object() || !cmd.contains("cmd") || !cmd["cmd"].is_string())
+        return refuse(http::status::bad_request, "expected {\"cmd\": ...}");
+    const auto name = cmd["cmd"].get<std::string>();
+    if (name != "kill" && name != "set") return refuse(http::status::bad_request, "not relayed: " + name);
+    try {
+        auto reply = ask_mm(args.mm, cmd);
+        reply.erase("type");
+        return done(http::status::ok, std::move(reply));  // od_mm answered; "ok" says if it applied
+    } catch (const MmDown& e) {
+        return refuse(http::status::service_unavailable, e.what());
+    } catch (const std::exception& e) {
+        return refuse(http::status::gateway_timeout, e.what());
+    }
 }
 
 void serve(tcp::socket sock, const Args& args) {
@@ -467,7 +550,14 @@ void serve(tcp::socket sock, const Args& args) {
         res.set(http::field::server, "od_web");
         res.keep_alive(req.keep_alive());
         const std::string_view target(req.target().data(), req.target().size());
-        if (req.method() != http::verb::get && req.method() != http::verb::head) {
+        if (req.method() == http::verb::post && target == "/api/mm") {
+            const auto remote = sock.remote_endpoint(ec);
+            auto [status, body] = post_mm(req, args, ec ? "?" : remote.address().to_string());
+            res.result(status);
+            res.set(http::field::content_type, "application/json");
+            res.set(http::field::cache_control, "no-store");
+            res.body() = body.dump();
+        } else if (req.method() != http::verb::get && req.method() != http::verb::head) {
             res.result(http::status::method_not_allowed);
         } else if (target == "/api/snapshot") {
             auto s = hub().latest();
@@ -660,9 +750,15 @@ int main(int argc, char** argv) {
     Args args;
     if (!parse(argc, argv, args)) {
         std::puts("usage: od_web [--bus SHM_NAME] [--trades-bus SHM_NAME] [--bind ADDR] [--port N]\n"
-                  "              [--refresh-ms N] [--static DIR] [--mm SOCKET_PATH|none]");
+                  "              [--refresh-ms N] [--static DIR] [--mm SOCKET_PATH|none]\n"
+                  "              [--audit FILE]");
         return 2;
     }
+    if (args.audit.empty()) {
+        const char* home = std::getenv("HOME");
+        args.audit = std::string(home ? home : ".") + "/.local/state/optionsdesk/audit.jsonl";
+    }
+    audit().open(args.audit);
     struct sigaction sa {};
     sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, nullptr);
