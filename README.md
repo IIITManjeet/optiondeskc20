@@ -29,15 +29,18 @@ Deribit REST ──> Snapshot ──> OptionChain ──> per-expiry IVs ──>
 
 ## Build (Linux)
 
-Requires GCC 12+ or Clang 15+, CMake 3.20+, libcurl, OpenSSL and Boost (1.74+,
+Requires GCC 12+ or Clang 15+, CMake 3.20+, libcurl, OpenSSL, zlib and Boost (1.74+,
 headers only). nlohmann/json, simdjson and GoogleTest are fetched by CMake.
 
 ```bash
-sudo apt install build-essential cmake libcurl4-openssl-dev libssl-dev libboost-dev
+sudo apt install build-essential cmake libcurl4-openssl-dev libssl-dev zlib1g-dev libboost-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build          # or ./build/od_tests
 ```
+
+CI (`.github/workflows/ci.yml`) does the same on every push and pull request, without
+`-march=native` (`-DOD_NATIVE=OFF`), and typechecks, tests and builds the web demo.
 
 ## Run
 

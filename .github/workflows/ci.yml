@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpp:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4-openssl-dev libssl-dev zlib1g-dev libboost-dev
+      - name: Configure
+        # No -march=native: the runner's CPU is not the desk's.
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOD_NATIVE=OFF
+      - name: Build
+        run: cmake --build build -j4
+      - name: Test
+        run: ./build/od_tests
+
+  ui:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test
+      - name: Build the demo
+        run: npm run build:demo
