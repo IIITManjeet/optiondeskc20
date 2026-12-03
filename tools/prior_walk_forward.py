@@ -22,8 +22,49 @@ import argparse
 import math
 import os
 
-from journal_stats import pooled_rate, cached_summary
+from journal_stats import cached_summary, pooled_rate
 from prior_eval import load_prior, loglik, option_counts
+
+
+def walk_forward(journals, shrinks, shape=False, floor=1e-4, fixed=None):
+    """Score last/pooled priors (at each shrink) on each journal after the first.
+
+    Returns (names, rows, total): rows are (journal, minutes, trades, cells) with
+    cells in bits/trade vs flat per name, or None for a journal without trades;
+    total is (trades, cells) trade-weighted over all scored journals.
+    """
+    stats = [cached_summary(p) for p in journals]
+    tag = lambda a: f"/{a:g}" if len(shrinks) > 1 or a else ""
+    names = [f"{n}{tag(a)}" for n in ("last", "pooled") for a in shrinks] + (["fixed"] if fixed else [])
+    totals = {n: 0.0 for n in names}
+    total_trades = 0
+    out = []
+    for t in range(1, len(journals)):
+        minutes, rows = option_counts(journals[t])
+        trades = sum(k for *_, k in rows)
+        if trades == 0:
+            out.append((journals[t], minutes, 0, None))
+            continue
+        exposure = sum(m for _, m, _ in rows)
+        flat = max(trades / exposure, floor)
+        base = loglik(rows, lambda key: flat)
+        priors = {}
+        for a in shrinks:
+            priors[f"last{tag(a)}"] = pooled_rate(stats[t - 1:t], a)[0]
+            priors[f"pooled{tag(a)}"] = pooled_rate(stats[:t], a)[0]
+        if fixed:
+            priors["fixed"] = fixed
+        cells = []
+        for n in names:
+            r = lambda key, p=priors[n]: max(p[key[0]][key[1]], floor)
+            scale = trades / sum(r(key) * m for key, m, _ in rows) if shape else 1.0
+            gain = loglik(rows, lambda key: r(key) * scale) - base
+            totals[n] += gain
+            cells.append(gain / trades / math.log(2))
+        total_trades += trades
+        out.append((journals[t], minutes, trades, cells))
+    total = [totals[n] / total_trades / math.log(2) if total_trades else 0.0 for n in names]
+    return names, out, (total_trades, total)
 
 
 def main():
@@ -38,41 +79,18 @@ def main():
         raise SystemExit("need at least two journals")
 
     fixed = load_prior(args.prior) if args.prior else None
-    stats = [cached_summary(p) for p in args.journal]
-    tag = lambda a: f"/{a:g}" if len(args.shrink) > 1 or a else ""
-    names = [f"{n}{tag(a)}" for n in ("last", "pooled") for a in args.shrink] + (["fixed"] if fixed else [])
+    names, rows, (total_trades, total) = walk_forward(args.journal, args.shrink, args.shape, args.floor, fixed)
     width = max(9, max(map(len, names)) + 2)
-    totals = {n: 0.0 for n in names}
-    total_trades = 0
     print(f"{'test journal':<34} {'min':>5} {'trades':>6} " + "".join(f"{n:>{width}}" for n in names))
-    for t in range(1, len(args.journal)):
-        minutes, rows = option_counts(args.journal[t])
-        trades = sum(k for *_, k in rows)
-        if trades == 0:
-            print(f"{os.path.basename(args.journal[t]):<34} {minutes:5.0f} {0:6d}   (no trades, skipped)")
+    for path, minutes, trades, cells in rows:
+        if cells is None:
+            print(f"{os.path.basename(path):<34} {minutes:5.0f} {0:6d}   (no trades, skipped)")
             continue
-        exposure = sum(m for _, m, _ in rows)
-        flat = max(trades / exposure, args.floor)
-        base = loglik(rows, lambda key: flat)
-        priors = {}
-        for a in args.shrink:
-            priors[f"last{tag(a)}"] = pooled_rate(stats[t - 1:t], a)[0]
-            priors[f"pooled{tag(a)}"] = pooled_rate(stats[:t], a)[0]
-        if fixed:
-            priors["fixed"] = fixed
-        cells = []
-        for n in names:
-            r = lambda key, p=priors[n]: max(p[key[0]][key[1]], args.floor)
-            scale = trades / sum(r(key) * m for key, m, _ in rows) if args.shape else 1.0
-            gain = loglik(rows, lambda key: r(key) * scale) - base
-            totals[n] += gain
-            cells.append(gain / trades / math.log(2))
-        total_trades += trades
-        print(f"{os.path.basename(args.journal[t]):<34} {minutes:5.0f} {trades:6d} "
+        print(f"{os.path.basename(path):<34} {minutes:5.0f} {trades:6d} "
               + "".join(f"{c:+{width}.3f}" for c in cells))
     if total_trades:
         print(f"{'all (trade-weighted)':<34} {'':>5} {total_trades:6d} "
-              + "".join(f"{totals[n] / total_trades / math.log(2):+{width}.3f}" for n in names))
+              + "".join(f"{c:+{width}.3f}" for c in total))
     print("\nbits per trade vs a flat rate taken from each test journal itself; positive = better than flat"
           + ("\n(--shape: each prior rescaled to the test journal's total, so only the shape is scored)"
              if args.shape else ""))

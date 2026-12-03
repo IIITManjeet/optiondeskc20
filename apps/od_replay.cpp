@@ -2,6 +2,7 @@
 //
 //   od_replay --journal data/btc.odj --config examples/mm_btc.json
 //   od_replay --journal data/btc.odj --config a.json --config b.json   compare configs
+//   od_replay ... --json out.json   also write the summary tables as JSON (Research page)
 //
 // The engine sees exactly what it would have seen live: the same events in the
 // same order, and a clock that is the recorded receive time of each event.
@@ -14,7 +15,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -79,11 +83,44 @@ Result run(const std::string& journal_path, const std::string& config_path, bool
     return r;
 }
 
+std::string base_name(const std::string& path) {
+    const auto slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// The two summary tables printed by main(), one object per config, in the same units
+// (shares as fractions, not %).
+nlohmann::json results_json(const std::string& journal, const std::vector<Result>& results) {
+    auto runs = nlohmann::json::array();
+    for (const auto& r : results) {
+        const auto& s = r.stats;
+        runs.push_back({{"config", base_name(r.config)},
+                        {"events", r.events},
+                        {"sim_s", r.sim_s},
+                        {"trades_quoted", s.trades_quoted},
+                        {"trades_at_quote", s.trades_at_quote},
+                        {"fills", r.fills},
+                        {"volume", r.volume},
+                        {"pnl_coin", r.pnl},
+                        {"fees_coin", r.fees},
+                        {"edge_at_fill_vol", s.edge_qty > 0 ? s.edge_vol_qty / s.edge_qty : 0.0},
+                        {"markout_5s_vol", s.mark_qty[1] > 0 ? s.mark_vol_qty[1] / s.mark_qty[1] : 0.0},
+                        {"quotes_up", s.quotes_up()},
+                        {"off_target_vol", s.avg_off_target_vol()},
+                        {"too_generous", s.adverse_share()},
+                        {"deferred", s.deferred},
+                        {"requests", s.requests},
+                        {"short_dated_share", s.short_dated_share()}});
+    }
+    return {{"journal", base_name(journal)}, {"runs", runs}};
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string journal;
     std::vector<std::string> configs;
+    std::string json_out;
     int status_ms = 60000;
     bool quiet = false;
     for (int i = 1; i < argc; ++i) {
@@ -93,9 +130,11 @@ int main(int argc, char** argv) {
         else if (f == "--journal") journal = argv[++i];
         else if (f == "--config") configs.push_back(argv[++i]);
         else if (f == "--status-ms") status_ms = std::atoi(argv[++i]);
+        else if (f == "--json") json_out = argv[++i];
     }
     if (journal.empty() || configs.empty()) {
-        std::puts("usage: od_replay --journal FILE --config FILE [--config FILE ...] [--status-ms N] [--quiet]");
+        std::puts("usage: od_replay --journal FILE --config FILE [--config FILE ...] [--status-ms N] [--quiet]\n"
+                  "                 [--json OUT]");
         return 2;
     }
     try {
@@ -111,8 +150,7 @@ int main(int argc, char** argv) {
             const auto& s = r.stats;
             const double edge = s.edge_qty > 0 ? s.edge_vol_qty / s.edge_qty : 0.0;
             const double m5 = s.mark_qty[1] > 0 ? s.mark_vol_qty[1] / s.mark_qty[1] : 0.0;
-            const auto slash = r.config.find_last_of('/');
-            const std::string name = slash == std::string::npos ? r.config : r.config.substr(slash + 1);
+            const std::string name = base_name(r.config);
             std::printf("%-18s %8llu %6.0f %7llu %7llu %6llu %7.1f %+10.5f %9.5f %+9.2f vol %+9.2f vol\n",
                         name.c_str(), static_cast<unsigned long long>(r.events),
                         r.wall_s > 0 ? r.sim_s / r.wall_s : 0.0,
@@ -126,8 +164,7 @@ int main(int argc, char** argv) {
                     "off target (vol)", "too generous", "deferred", "requests", "to <2-day opts");
         for (const auto& r : results) {
             const auto& s = r.stats;
-            const auto slash = r.config.find_last_of('/');
-            const std::string name = slash == std::string::npos ? r.config : r.config.substr(slash + 1);
+            const std::string name = base_name(r.config);
             std::printf("%-18s %9.1f%% %16.2f %13.1f%% %10llu %10llu %15.1f%%\n", name.c_str(),
                         100 * s.quotes_up(), s.avg_off_target_vol(), 100 * s.adverse_share(),
                         static_cast<unsigned long long>(s.deferred),
@@ -135,6 +172,11 @@ int main(int argc, char** argv) {
         }
         std::printf("\nsampled every requote over every side we want to show: share with a quote up, average\n"
                     "distance of the resting price from the wanted one, share resting on the generous side\n");
+        if (!json_out.empty()) {
+            std::ofstream f(json_out);
+            f << results_json(journal, results).dump(1) << "\n";
+            if (!f) throw std::runtime_error("can't write " + json_out);
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

@@ -66,6 +66,35 @@ def score(rows, m, floor, shape):
     return sum(n * math.log(x) - x for x, (_, _, n) in zip(lam, rows))
 
 
+def strength_scores(journals, shrink=1000.0, floor=1e-4, shape=False):
+    """Score each of STRENGTHS on each journal after the first.
+
+    Returns (rows, total): rows are (journal, trades, cells) with cells in bits/trade
+    vs flat per strength (journals without trades are left out); total is
+    (trades, cells) trade-weighted over all of them.
+    """
+    stats = [cached_summary(p) for p in journals]
+    totals = defaultdict(float)
+    total_trades = 0
+    out = []
+    for t in range(1, len(stats)):
+        rows = forecast_rows(stats[t], pooled_rate(stats[:t], shrink)[0])
+        trades = sum(n for *_, n in rows)
+        if not trades:
+            continue
+        flat = max(trades / len(rows), floor)
+        base = sum(n * math.log(flat) - flat for *_, n in rows)
+        cells = []
+        for m in STRENGTHS:
+            gain = score(rows, m, floor, shape) - base
+            totals[m] += gain
+            cells.append(gain / trades / math.log(2))
+        total_trades += trades
+        out.append((journals[t], trades, cells))
+    total = [totals[m] / total_trades / math.log(2) if total_trades else 0.0 for m in STRENGTHS]
+    return out, (total_trades, total)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("journal", nargs="+")
@@ -76,28 +105,13 @@ def main():
     if len(args.journal) < 2:
         raise SystemExit("need at least two journals")
 
-    stats = [cached_summary(p) for p in args.journal]
+    rows, (total_trades, total) = strength_scores(args.journal, args.shrink, args.floor, args.shape)
     label = lambda m: "prior" if m >= 1e8 else f"m={m:g}"
-    totals = defaultdict(float)
-    total_trades = 0
     print(f"{'test journal':<34} {'trades':>6} " + "".join(f"{label(m):>8}" for m in STRENGTHS))
-    for t in range(1, len(stats)):
-        rows = forecast_rows(stats[t], pooled_rate(stats[:t], args.shrink)[0])
-        trades = sum(n for *_, n in rows)
-        if not trades:
-            continue
-        flat = max(trades / len(rows), args.floor)
-        base = sum(n * math.log(flat) - flat for *_, n in rows)
-        cells = []
-        for m in STRENGTHS:
-            gain = score(rows, m, args.floor, args.shape) - base
-            totals[m] += gain
-            cells.append(gain / trades / math.log(2))
-        total_trades += trades
-        print(f"{os.path.basename(args.journal[t]):<34} {trades:6d} " + "".join(f"{c:+8.3f}" for c in cells))
+    for path, trades, cells in rows:
+        print(f"{os.path.basename(path):<34} {trades:6d} " + "".join(f"{c:+8.3f}" for c in cells))
     if total_trades:
-        print(f"{'all (trade-weighted)':<34} {total_trades:6d} "
-              + "".join(f"{totals[m] / total_trades / math.log(2):+8.3f}" for m in STRENGTHS))
+        print(f"{'all (trade-weighted)':<34} {total_trades:6d} " + "".join(f"{c:+8.3f}" for c in total))
     print("\nbits per trade vs flat for the next minute's trades; m = prior_strength_min"
           + ("\n(--shape: forecasts rescaled to each test journal's total)" if args.shape else ""))
 

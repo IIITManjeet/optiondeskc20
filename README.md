@@ -602,6 +602,29 @@ It deploys to Vercel as a static site: `ui/vercel.json` typechecks, tests and ru
 cd ui && npm run demo                                 # player on :5173; npm run build:demo -> ui/dist-demo
 ```
 
+The Research page shows the flow-prior work above from one exported file: the pooled
+prior as a heatmap, each session's trades by expiry, the walk-forward and
+`prior_strength_min` scores, and `od_replay` backtests (`--json` writes its summary
+tables). The backtest replays `btc_2026-10-18_1359.odj` (journal names are in local
+time, UTC+5:30; the page shows UTC), the hour after the last one the pooled prior was
+built from, at 2 requests/s with the configs in `examples/replay/`. On that hour the
+allocator cut the time spent too generous from 6.0% to 2.2%, and the prior changed
+little: the same 24 fills.
+
+```sh
+./build/od_replay --journal /mnt/d/optionsdesk-rec/btc_2026-10-18_1359.odj --quiet \
+    --config examples/replay/fixed.json --config examples/replay/allocator.json \
+    --config examples/replay/prior.json --json data/research/replay_2026-10-18_1359.json
+python3 tools/research_export.py --out ui/public/research.json \
+    --replay data/research/replay_2026-10-18_1359.json <the 18 journals, oldest first>
+```
+
+The page's scores differ slightly from the tables above (1990 walk-forward test trades
+rather than 1923, pooled shape at shrink 1000 +0.87 rather than +0.82, m = 10 +1.37
+rather than +1.30). Those tables and `btc_pooled_2026-10-18.json` were computed while
+the 13:00 chunk was still recording; the export reads the finished chunk. The
+conclusions are the same: shrink by about 1000, and m = 10.
+
 `od_web` can start before `od_feedd` and reattaches when it restarts. It binds
 127.0.0.1 by default. A snapshot is about 400 KB; localhost handles that easily.
 
@@ -638,6 +661,7 @@ cd ui && npm run demo                                 # player on :5173; npm run
 | `tools/journal_stats.py` | Where trades happen in a journal (expiry, moneyness, size); builds flow priors |
 | `tools/prior_eval.py` | Scores flow priors on journals they weren't built from |
 | `tools/prior_walk_forward.py` | Walk-forward test of flow priors over consecutive journals |
+| `tools/research_export.py` | Exports the prior, its scores and replay results for the web UI's Research page |
 | `tools/prior_strength.py` | Tunes how the engine weighs the flow prior against recent trades |
 | `tools/record_loop.sh` | Records hourly journal chunks until told to stop |
 | `apps/od_web.cpp` | Snapshot server for the web UI: buses → surface fit → WebSocket JSON, static files |

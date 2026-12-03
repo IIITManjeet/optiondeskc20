@@ -1,0 +1,62 @@
+{
+ "journal": "btc_2026-10-18_1359.odj",
+ "runs": [
+  {
+   "config": "fixed.json",
+   "deferred": 0,
+   "edge_at_fill_vol": 0.3275038293886103,
+   "events": 2258551,
+   "fees_coin": 0.005269528079033239,
+   "fills": 33,
+   "markout_5s_vol": -1.9140139966130827,
+   "off_target_vol": 0.17979985556693118,
+   "pnl_coin": -0.012245422640814851,
+   "quotes_up": 0.9790042806744454,
+   "requests": 6271,
+   "short_dated_share": 0.7319406793174932,
+   "sim_s": 3599.784224875,
+   "too_generous": 0.060378639631591055,
+   "trades_at_quote": 3,
+   "trades_quoted": 160,
+   "volume": 14.6
+  },
+  {
+   "config": "allocator.json",
+   "deferred": 145448,
+   "edge_at_fill_vol": 0.36395794640108875,
+   "events": 2258551,
+   "fees_coin": 0.0040018384799281334,
+   "fills": 24,
+   "markout_5s_vol": -2.1335348899836157,
+   "off_target_vol": 0.11225801091757209,
+   "pnl_coin": -0.009833114750309901,
+   "quotes_up": 0.9757153609654662,
+   "requests": 6148,
+   "short_dated_share": 0.5723812621990891,
+   "sim_s": 3599.784224875,
+   "too_generous": 0.022211355666719838,
+   "trades_at_quote": 2,
+   "trades_quoted": 160,
+   "volume": 11.1
+  },
+  {
+   "config": "prior.json",
+   "deferred": 148556,
+   "edge_at_fill_vol": 0.36395794640108875,
+   "events": 2258551,
+   "fees_coin": 0.0040018384799281334,
+   "fills": 24,
+   "markout_5s_vol": -2.1335348899836157,
+   "off_target_vol": 0.11876231229413943,
+   "pnl_coin": -0.009833114750309901,
+   "quotes_up": 0.9762569048439155,
+   "requests": 6153,
+   "short_dated_share": 0.5899561189663579,
+   "sim_s": 3599.784224875,
+   "too_generous": 0.02217681998958522,
+   "trades_at_quote": 3,
+   "trades_quoted": 160,
+   "volume": 11.1
+  }
+ ]
+}

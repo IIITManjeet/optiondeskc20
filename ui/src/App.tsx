@@ -2,6 +2,7 @@ import { NavLink, Navigate, Route, Routes } from "react-router-dom";
 import { About } from "./pages/About";
 import { Desk } from "./pages/Desk";
 import { Pricer } from "./pages/Pricer";
+import { Research } from "./pages/Research";
 
 const DEMO = import.meta.env.MODE === "demo";
 // The demo lands on About (docs/UI.md, Flows); the console lands on the Desk.
@@ -13,7 +14,7 @@ const PAGES: { to: string; label: string; ready: boolean; demo: boolean; console
   { to: "/", label: "About", ready: true, demo: true, console: false },
   { to: DESK_PATH, label: "Desk", ready: true, demo: true, console: true },
   { to: "/pricer", label: "Pricer", ready: true, demo: true, console: true },
-  { to: "/research", label: "Research", ready: false, demo: true, console: true },
+  { to: "/research", label: "Research", ready: true, demo: true, console: true },
   { to: "/mm", label: "Market maker", ready: false, demo: false, console: true },
   { to: "/orders", label: "Orders", ready: false, demo: false, console: true },
   { to: "/configs", label: "Configs", ready: false, demo: false, console: true },
@@ -45,6 +46,7 @@ export function App() {
           {DEMO && <Route path="/" element={<About />} />}
           <Route path={DESK_PATH} element={<Desk />} />
           <Route path="/pricer" element={<Pricer />} />
+          <Route path="/research" element={<Research />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
