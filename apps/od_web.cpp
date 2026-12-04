@@ -63,6 +63,8 @@
 
 #include "od/feed_bus.hpp"
 #include "od/histogram.hpp"
+#include "od/mm_control.hpp"
+#include "od/mm_engine.hpp"
 #include "od/surface.hpp"
 #include "od/thread_util.hpp"
 #include "od/web_snapshot.hpp"
@@ -88,6 +90,10 @@ struct Args {
     std::string static_dir;
     std::string mm = "/tmp/od_mm_BTC.sock";  // od_mm's control socket; "none" disables /ws/mm
     std::string audit;  // default ~/.local/state/optionsdesk/audit.jsonl
+    std::string presets = "examples";  // built-in presets: mm_*.json, read-only
+    std::string user_presets;          // default ~/.config/optionsdesk/presets
+    std::string mm_bin;                // default: od_mm next to this executable
+    std::string log_dir;               // od_mm logs; default ~/.local/state/optionsdesk/logs
 };
 
 bool parse(int argc, char** argv, Args& a) {
@@ -103,6 +109,10 @@ bool parse(int argc, char** argv, Args& a) {
         else if (f == "--static") a.static_dir = v;
         else if (f == "--mm") a.mm = v;
         else if (f == "--audit") a.audit = v;
+        else if (f == "--presets") a.presets = v;
+        else if (f == "--user-presets") a.user_presets = v;
+        else if (f == "--mm-bin") a.mm_bin = v;
+        else if (f == "--log-dir") a.log_dir = v;
         else return false;
     }
     return a.port > 0 && a.refresh_ms >= 100;
@@ -491,12 +501,94 @@ nlohmann::json ask_mm(const std::string& path, const nlohmann::json& cmd) {
     }
 }
 
-// A control action from the page. Checked here before od_mm sees it (od_mm checks
-// the values itself), relayed, and written to the audit log either way.
-std::pair<http::status, nlohmann::json> post_mm(const http::request<http::string_body>& req, const Args& args,
-                                                const std::string& from) {
+// The od_mm this od_web starts and stops. Leaked like the Hub.
+od::mmctl::Process* g_proc = nullptr;
+
+// A started od_mm that dies within this long (a bad config, no feed, nothing to
+// quote) is reported as a failed start, with its log.
+constexpr auto kStartCheck = std::chrono::milliseconds(1500);
+
+std::pair<http::status, nlohmann::json> start_mm(const Args& args, const nlohmann::json& cmd) {
     using json = nlohmann::json;
-    json rec{{"ts_ms", system_ms()}, {"from", from}, {"origin", std::string(req[http::field::origin])}};
+    const auto fail = [](http::status s, const std::string& why) { return std::pair{s, json{{"ok", false}, {"error", why}}}; };
+    if (cmd.value("mode", "sim") != "sim")
+        return fail(http::status::forbidden, "testnet runs are started from a terminal: they need the account's keys");
+    const auto id = cmd.value("preset", std::string());
+    const auto preset = od::mmctl::find_preset(args.presets, args.user_presets, id);
+    if (!preset) return fail(http::status::not_found, "no preset " + id);
+    try {
+        (void)od::load_mm_config(preset->path);
+    } catch (const std::exception& e) {
+        return fail(http::status::unprocessable_entity, preset->name + ": " + e.what());
+    }
+    try {
+        (void)ask_mm(args.mm, {{"cmd", "status"}});
+        return fail(http::status::conflict, "od_mm is already running on " + args.mm);
+    } catch (const MmDown&) {
+        // free: go on
+    } catch (const std::exception&) {
+        return fail(http::status::conflict, "something is listening on " + args.mm);
+    }
+    pid_t pid = 0;
+    try {
+        pid = g_proc->start({"--config", preset->path, "--gateway", "sim", "--control", args.mm}, preset->id);
+    } catch (const std::exception& e) {
+        return fail(http::status::conflict, e.what());
+    }
+    const auto until = std::chrono::steady_clock::now() + kStartCheck;
+    while (std::chrono::steady_clock::now() < until && g_proc->running())
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto st = g_proc->state();
+    if (!st["running"].get<bool>()) {
+        st["ok"] = false;
+        st["error"] = "od_mm exited at once; see its log";
+        return {http::status::bad_gateway, st};
+    }
+    return {http::status::ok, json{{"ok", true}, {"pid", pid}, {"preset", preset->id}, {"log", st["log"]}}};
+}
+
+std::pair<http::status, nlohmann::json> stop_mm(const Args& args) {
+    using json = nlohmann::json;
+    const auto fail = [](http::status s, const std::string& why) { return std::pair{s, json{{"ok", false}, {"error", why}}}; };
+    pid_t pid = 0;
+    try {
+        const auto r = ask_mm(args.mm, {{"cmd", "status"}});
+        pid = r.at("status").value("pid", 0);
+    } catch (const MmDown&) {
+        if (!g_proc->running()) return fail(http::status::service_unavailable, "od_mm is not running");
+        pid = g_proc->state().value("pid", 0);  // started, not listening yet
+    } catch (const std::exception& e) {
+        return fail(http::status::gateway_timeout, e.what());
+    }
+    if (const auto why = od::mmctl::interrupt_od_mm(pid); !why.empty()) return fail(http::status::conflict, why);
+    return {http::status::ok, json{{"ok", true}, {"pid", pid}, {"stopping", true}}};
+}
+
+std::pair<http::status, nlohmann::json> save_preset(const Args& args, const nlohmann::json& cmd) {
+    using json = nlohmann::json;
+    const auto fail = [](http::status s, const std::string& why) { return std::pair{s, json{{"ok", false}, {"error", why}}}; };
+    // The copy's relative paths (the flow prior) are resolved against the preset it
+    // was made from.
+    std::string base_dir = args.user_presets;
+    if (const auto b = od::mmctl::find_preset(args.presets, args.user_presets, cmd.value("base", std::string())))
+        base_dir = fs::path(b->path).parent_path().string();
+    try {
+        const auto p = od::mmctl::save_preset(args.user_presets, cmd.value("name", std::string()),
+                                              cmd.value("config", json()), base_dir, cmd.value("overwrite", false));
+        return {http::status::ok, json{{"ok", true}, {"preset", {{"id", p.id}, {"name", p.name}, {"path", p.path}}}}};
+    } catch (const std::invalid_argument& e) {
+        return fail(http::status::unprocessable_entity, e.what());
+    }
+}
+
+// A control action from the page (POST /api/mm or /api/presets). Checked here
+// before anything happens (od_mm checks values itself), then done, and written to
+// the audit log either way.
+std::pair<http::status, nlohmann::json> post_control(const http::request<http::string_body>& req, const Args& args,
+                                                     const std::string& from, std::string_view target) {
+    using json = nlohmann::json;
+    json rec{{"ts_ms", system_ms()}, {"from", from}, {"origin", std::string(req[http::field::origin])},
+             {"target", std::string(target)}};
     // Parsed first, so even a refused attempt is logged with what it tried to do.
     const auto cmd = json::parse(req.body().substr(0, 64 * 1024), nullptr, false);
     rec["cmd"] = cmd.is_discarded() ? json(req.body().substr(0, 200)) : cmd;
@@ -522,6 +614,15 @@ std::pair<http::status, nlohmann::json> post_mm(const http::request<http::string
     if (!cmd.is_object() || !cmd.contains("cmd") || !cmd["cmd"].is_string())
         return refuse(http::status::bad_request, "expected {\"cmd\": ...}");
     const auto name = cmd["cmd"].get<std::string>();
+    if (target == "/api/presets") {
+        if (name != "save") return refuse(http::status::bad_request, "presets take only save");
+        auto [s, reply] = save_preset(args, cmd);
+        return done(s, std::move(reply));
+    }
+    if (name == "start" || name == "stop") {
+        auto [s, reply] = name == "start" ? start_mm(args, cmd) : stop_mm(args);
+        return done(s, std::move(reply));
+    }
     if (name != "kill" && name != "set") return refuse(http::status::bad_request, "not relayed: " + name);
     try {
         auto reply = ask_mm(args.mm, cmd);
@@ -550,15 +651,22 @@ void serve(tcp::socket sock, const Args& args) {
         res.set(http::field::server, "od_web");
         res.keep_alive(req.keep_alive());
         const std::string_view target(req.target().data(), req.target().size());
-        if (req.method() == http::verb::post && target == "/api/mm") {
-            const auto remote = sock.remote_endpoint(ec);
-            auto [status, body] = post_mm(req, args, ec ? "?" : remote.address().to_string());
-            res.result(status);
+        auto json_body = [&](http::status s, const nlohmann::json& body) {
+            res.result(s);
             res.set(http::field::content_type, "application/json");
             res.set(http::field::cache_control, "no-store");
             res.body() = body.dump();
+        };
+        if (req.method() == http::verb::post && (target == "/api/mm" || target == "/api/presets")) {
+            const auto remote = sock.remote_endpoint(ec);
+            auto [status, body] = post_control(req, args, ec ? "?" : remote.address().to_string(), target);
+            json_body(status, body);
         } else if (req.method() != http::verb::get && req.method() != http::verb::head) {
             res.result(http::status::method_not_allowed);
+        } else if (target == "/api/presets") {
+            json_body(http::status::ok, od::mmctl::presets_json(args.presets, args.user_presets));
+        } else if (target == "/api/mm/process") {
+            json_body(http::status::ok, g_proc->state());
         } else if (target == "/api/snapshot") {
             auto s = hub().latest();
             res.set(http::field::content_type, "application/json");
@@ -751,14 +859,21 @@ int main(int argc, char** argv) {
     if (!parse(argc, argv, args)) {
         std::puts("usage: od_web [--bus SHM_NAME] [--trades-bus SHM_NAME] [--bind ADDR] [--port N]\n"
                   "              [--refresh-ms N] [--static DIR] [--mm SOCKET_PATH|none]\n"
-                  "              [--audit FILE]");
+                  "              [--audit FILE] [--presets DIR] [--user-presets DIR] [--mm-bin PATH]\n"
+                  "              [--log-dir DIR]");
         return 2;
     }
-    if (args.audit.empty()) {
-        const char* home = std::getenv("HOME");
-        args.audit = std::string(home ? home : ".") + "/.local/state/optionsdesk/audit.jsonl";
+    const std::string home = std::getenv("HOME") ? std::getenv("HOME") : ".";
+    if (args.audit.empty()) args.audit = home + "/.local/state/optionsdesk/audit.jsonl";
+    if (args.user_presets.empty()) args.user_presets = home + "/.config/optionsdesk/presets";
+    if (args.log_dir.empty()) args.log_dir = home + "/.local/state/optionsdesk/logs";
+    if (args.mm_bin.empty()) {
+        std::error_code ec;
+        args.mm_bin = (fs::read_symlink("/proc/self/exe", ec).parent_path() / "od_mm").string();
     }
+    args.presets = fs::absolute(args.presets).string();
     audit().open(args.audit);
+    g_proc = new od::mmctl::Process(args.mm_bin, args.log_dir);
     struct sigaction sa {};
     sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, nullptr);
@@ -801,6 +916,7 @@ int main(int argc, char** argv) {
                 worker.post(desk.job(std::max(window_s, 1e-3)));
                 window_start = now;
                 was_attached = desk.attached();
+                g_proc->reap();  // an od_mm we started that has exited leaves no zombie
             }
         }
     }

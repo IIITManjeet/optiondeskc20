@@ -694,6 +694,36 @@ conclusions are the same: shrink by about 1000, and m = 10.
 curl -s localhost:8090/api/mm -H 'Content-Type: application/json' -d '{"cmd":"kill"}'
 ```
 
+**Starting and stopping `od_mm`** goes through the same POST, with the same checks:
+- `{"cmd":"start","preset":"builtin:mm_btc"}` starts `od_mm` on the simulated
+  exchange with that preset, listening on `--mm`.
+  - Only a listed preset can be started, never a path.
+  - Only sim: a testnet run needs the account's keys, so it is started from a
+    terminal.
+  - It is refused while an `od_mm` is already on the socket.
+  - `od_mm` runs in its own session and keeps running if `od_web` exits. Its output
+    goes to a file in `--log-dir` (default `~/.local/state/optionsdesk/logs`).
+  - If it dies within 1.5 s (a bad config, no feed, nothing to quote), the reply
+    says so and includes its log.
+- `{"cmd":"stop"}` sends SIGINT to the running `od_mm`, even one started by hand:
+  it cancels everything and writes its final report. The signal goes only to a
+  process whose executable is `od_mm` and that belongs to the same user.
+- `GET /api/mm/process` shows the last start: pid, preset, exit code and the end of
+  its log.
+
+**Presets** are the configs a run can start with:
+- the built-ins, `examples/mm_*.json` (`--presets DIR`), which are read-only;
+- your own, in `~/.config/optionsdesk/presets` (`--user-presets DIR`).
+
+`GET /api/presets` lists them, with their contents and whether the engine's config
+loader accepts them. `POST /api/presets` with `{"cmd":"save","name","base","config"}`
+saves a copy:
+- The name is 1-40 letters, digits, `_` or `-`.
+- An existing file is replaced only with `"overwrite":true`.
+- The engine's loader must accept the copy before it replaces anything.
+- A relative `flow_prior` is made absolute, resolved from the preset it was copied
+  from (`base`), so the copy still finds it.
+
 The public demo has no `od_web`, so nothing on the internet can reach either endpoint.
 
 ## What's in here
