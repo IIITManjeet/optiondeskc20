@@ -9,7 +9,10 @@
 //
 //   GET /ws             WebSocket: a snapshot per refresh (see od/web_snapshot.hpp)
 //   GET /ws/mm          WebSocket, read-only: od_mm's status (see below)
-//   POST /api/mm        a market maker command: {"cmd":"kill"} or {"cmd":"set",...}
+//   POST /api/mm        a market maker command: kill, set, start (a preset, sim only), stop
+//   GET /api/mm/process the od_mm started from here: pid, preset, exit, log tail
+//   GET /api/presets    presets to start with (built-in and the user's), checked by the engine
+//   POST /api/presets   {"cmd":"save",...}: an edited copy, into --user-presets
 //   GET /api/snapshot   the latest snapshot, once
 //   GET /*              files from --static (the built UI), index.html otherwise
 //

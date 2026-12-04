@@ -127,3 +127,26 @@ export interface MmReply {
   killed?: boolean;
   params?: MmParams;
 }
+
+/** GET /api/presets: a config od_web can start od_mm with. */
+export interface PresetInfo {
+  id: string; // "builtin:mm_btc" | "user:<name>"
+  name: string;
+  builtin: boolean;
+  path: string;
+  ok: boolean; // the engine's config loader accepts it
+  error?: string;
+  config: Record<string, unknown> | null;
+}
+
+/** GET /api/mm/process: the last od_mm started from od_web. */
+export interface ProcessState {
+  running: boolean;
+  pid: number | null;
+  label?: string; // the preset id
+  started_ms?: number;
+  exit_code?: number;
+  exit_signal?: number;
+  log?: string;
+  log_tail?: string;
+}

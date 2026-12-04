@@ -12,6 +12,7 @@ const DESK_PATH = DEMO ? "/desk" : "/";
 // Console-only pages: a lazy import behind a build-time constant, so the demo bundle
 // has none of their code (ui/CLAUDE.md, Two builds).
 const MarketMaker = DEMO ? null : lazy(() => import("./console/MarketMaker"));
+const Configs = DEMO ? null : lazy(() => import("./console/Configs"));
 
 // Pages not built yet arrive in later phases (docs/UI.md); they're listed disabled
 // so the layout is final from the start. The demo build lists only its own pages.
@@ -22,7 +23,7 @@ const PAGES: { to: string; label: string; ready: boolean; demo: boolean; console
   { to: "/research", label: "Research", ready: true, demo: true, console: true },
   { to: "/mm", label: "Market maker", ready: true, demo: false, console: true },
   { to: "/orders", label: "Orders", ready: false, demo: false, console: true },
-  { to: "/configs", label: "Configs", ready: false, demo: false, console: true },
+  { to: "/configs", label: "Configs", ready: true, demo: false, console: true },
   { to: "/history", label: "History", ready: false, demo: false, console: true },
   { to: "/system", label: "System", ready: false, demo: false, console: true },
 ];
@@ -58,6 +59,16 @@ export function App() {
               element={
                 <Suspense fallback={<div className="desk-wait">Loading…</div>}>
                   <MarketMaker />
+                </Suspense>
+              }
+            />
+          )}
+          {Configs && (
+            <Route
+              path="/configs"
+              element={
+                <Suspense fallback={<div className="desk-wait">Loading…</div>}>
+                  <Configs />
                 </Suspense>
               }
             />

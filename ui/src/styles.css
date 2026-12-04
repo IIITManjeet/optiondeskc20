@@ -760,7 +760,7 @@ svg.arch {
   gap: 6px;
   padding: 6px;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(300px, 0.8fr);
-  grid-template-rows: auto minmax(0, 1.3fr) minmax(0, 1fr);
+  grid-template-rows: auto minmax(360px, 1.4fr) minmax(0, 0.8fr);
   grid-template-areas:
     "pnl       risk      quality"
     "quotes    quotes    tuning"
@@ -974,4 +974,91 @@ h3.sub {
   align-items: center;
   gap: 8px;
   font-size: 12px;
+}
+
+/* --- run bar and configs (console) ------------------------------------------ */
+
+.runbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.runlog {
+  flex-basis: 100%;
+  max-height: 160px;
+  overflow: auto;
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  font: 11px var(--mono);
+  white-space: pre-wrap;
+}
+select.pick {
+  padding: 2px 6px;
+}
+
+.configs-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  grid-template-columns: minmax(220px, 0.28fr) minmax(0, 1fr);
+}
+.cfg-edit .panel-body {
+  display: flex;
+  flex-direction: column;
+}
+.cfg-groups {
+  flex: 1;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 8px 14px;
+  padding: 8px 10px;
+  align-content: start;
+}
+.cfg-group {
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 4px 8px 8px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cfg-group legend {
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.cfg-group .tune {
+  grid-template-columns: 130px minmax(0, 1fr) 64px;
+}
+.cfg-group .seg button {
+  padding: 1px 6px;
+}
+.cfg-error {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.tuning-actions input.name {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--text);
+  padding: 2px 6px;
+  font: 12px var(--mono);
+  width: 180px;
+}
+.tuning-actions input.name.bad {
+  border-color: var(--ask);
 }

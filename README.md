@@ -617,10 +617,21 @@ from `/ws/mm` (see below). It shows:
 - positions;
 - fills with their 1/5/30 s mark-outs.
 
-It also has the kill switch, which asks for confirmation, and live tuning, which
-lists the changes before it applies them. Both are POSTs, so they are audited.
-`npm run mock` shows it on a status recorded with `od_replay --status-out`. The
-public demo doesn't include the page or any of its code.
+It also has these controls, each a POST and so audited:
+- **Start (sim)** with a preset, and **Stop**, which asks for confirmation (see
+  *Starting and stopping* below);
+- the kill switch, which also asks for confirmation;
+- live tuning, which lists the changes before it applies them.
+
+`npm run mock` shows the page on a status recorded with `od_replay --status-out`.
+
+The **Configs** page (`/configs`) lists the presets, with whether the engine accepts
+each one, and shows a preset's settings by group. A field the file leaves out shows
+the engine's default. Any preset can be edited and saved under a new name: built-ins
+are never overwritten, and replacing one of your own needs a tick. **Run this
+preset…** picks it on the Market maker page.
+
+The public demo doesn't include either page or any of their code.
 
 ```sh
 ./build/od_feedd --currency BTC                       # WSL, terminal 1

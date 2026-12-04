@@ -10,6 +10,7 @@ import { MmPositions } from "./panels/MmPositions";
 import { MmQuality } from "./panels/MmQuality";
 import { MmQuotes } from "./panels/MmQuotes";
 import { MmRisk } from "./panels/MmRisk";
+import { MmRunBar } from "./panels/MmRunBar";
 import { MmTuning } from "./panels/MmTuning";
 
 const STALE_MS = 3000; // ui/CLAUDE.md: older than this is never shown as live
@@ -48,16 +49,25 @@ export default function MarketMaker() {
     : !link.commands
     ? { ok: false, why: "od_web refuses commands from this page (not loopback, or another origin)" }
     : { ok: true, why: "" };
+  // Starting needs od_web's permission but not a running od_mm.
+  const control = mock
+    ? { ok: false, why: "mock mode: read-only" }
+    : !socketOpen || !link
+    ? { ok: false, why: "not connected to od_web" }
+    : !link.commands
+    ? { ok: false, why: "od_web refuses commands from this page (not loopback, or another origin)" }
+    : { ok: true, why: "" };
 
   return (
     <div className="desk">
       <MmHeader status={status} view={view} ageMs={ageMs} mock={mock} commands={commands} now={now} />
+      <MmRunBar running={link?.up === true} commands={control} mock={mock} />
       {!status ? (
         <div className="desk-wait">
           {view === "disconnected"
             ? "Connecting to od_web… (WSL: ~/build/optionsdesk/od_web)"
             : view === "mm-down"
-            ? `od_mm is not running (od_web is watching ${link?.socket}). Start it: ~/build/optionsdesk/od_mm --config examples/mm_btc.json`
+            ? `od_mm is not running (od_web is watching ${link?.socket}). Start it above with a preset, or from a terminal: ~/build/optionsdesk/od_mm --config examples/mm_btc.json`
             : "Waiting for od_mm's first status…"}
         </div>
       ) : (
